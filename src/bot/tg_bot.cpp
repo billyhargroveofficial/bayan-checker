@@ -211,6 +211,75 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
     }
 }
 
+void TelegramBotRunner::enrich_x_links(LogicalPost& post) {
+    if (post.canonical_urls.empty()) return;
+    for (const auto& u : post.canonical_urls) {
+        // Match canonical "x.com/<user>/status/<id>" or "twitter.com/<user>/status/<id>"
+        std::string rest;
+        if (u.rfind("x.com/", 0) == 0) rest = u.substr(6);
+        else if (u.rfind("twitter.com/", 0) == 0) rest = u.substr(12);
+        else continue;
+
+        size_t p1 = rest.find("/status/");
+        if (p1 == std::string::npos || p1 == 0) continue;
+        std::string user = rest.substr(0, p1);
+        std::string id_part = rest.substr(p1 + 8);
+        size_t id_end = 0;
+        while (id_end < id_part.size() && std::isdigit(static_cast<unsigned char>(id_part[id_end]))) ++id_end;
+        if (id_end < 6) continue;
+        std::string status_id = id_part.substr(0, id_end);
+
+        std::string api_url = "https://api.fxtwitter.com/" + user + "/status/" + status_id;
+        std::vector<uint8_t> raw;
+        auto r = http_.get_bytes(api_url, raw, 256 * 1024, 6);
+        if (r.status != 200 || raw.empty()) continue;
+
+        Json root;
+        std::string body(reinterpret_cast<const char*>(raw.data()), raw.size());
+        if (!Json::parse(body, root) || !root.has("tweet") || !root.at("tweet").is_object()) continue;
+        const auto& tw = root.at("tweet");
+        std::string tw_text = tw.at("text").as_str();
+        if (tw.has("quote") && tw.at("quote").is_object()) {
+            std::string qt = tw.at("quote").at("text").as_str();
+            if (!qt.empty()) {
+                if (!tw_text.empty()) tw_text += " ";
+                tw_text += qt;
+            }
+        }
+        if (!tw_text.empty()) {
+            if (!post.raw_text.empty()) post.raw_text += "\n";
+            post.raw_text += tw_text;
+        }
+
+        bool fetched_img = false;
+        if (!post.has_image && tw.has("media") && tw.at("media").is_object()) {
+            const auto& med = tw.at("media");
+            std::string img_url;
+            if (med.has("photos") && med.at("photos").is_array() && !med.at("photos").arr.empty()) {
+                img_url = med.at("photos").arr.front().at("url").as_str();
+            } else if (med.has("videos") && med.at("videos").is_array() && !med.at("videos").arr.empty()) {
+                img_url = med.at("videos").arr.front().at("thumbnail_url").as_str();
+            }
+            if (!img_url.empty()) {
+                size_t orig_pos = img_url.find("name=orig");
+                if (orig_pos != std::string::npos) img_url.replace(orig_pos, 9, "name=medium");
+                std::vector<uint8_t> ib;
+                auto ir = http_.get_bytes(img_url, ib, 3 * 1024 * 1024, 8);
+                if (ir.status == 200 && !ib.empty()) {
+                    post.image_bytes = std::move(ib);
+                    post.has_image = true;
+                    fetched_img = true;
+                }
+            }
+        }
+
+        std::fprintf(stdout, "[X-Enrich] @%s/status/%s text=%zuB img=%d\n",
+                     user.c_str(), status_id.c_str(), tw_text.size(), fetched_img ? 1 : 0);
+        std::fflush(stdout);
+        break; // Enrich first X link per message
+    }
+}
+
 void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string& file_id) {
     bool is_e2e_dm = (cfg_.e2e_dm_user_id != 0 && post.chat_id == cfg_.e2e_dm_user_id);
     // Standard reaction scope: forwards/reposts, any image/screenshot, or external links
@@ -236,6 +305,12 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
         if (post.file_unique_id.empty() || !cache_.has_vis_for_file_unique_id(post.file_unique_id)) {
             download_tg_file(file_id, post.image_bytes);
         }
+    }
+
+    // Automatically fetch tweet text + attached photo for x.com / twitter.com links
+    // so later screenshots or Russian TG reposts of the same tweet are caught!
+    if (has_external_url) {
+        enrich_x_links(post);
     }
 
     double grace = is_e2e_dm ? 0.0 : cfg_.same_sender_grace_sec;

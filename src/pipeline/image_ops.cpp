@@ -212,7 +212,7 @@ std::string extract_image_ocr_text(const uint8_t* data, size_t size, size_t max_
 
     std::string raw_out;
     raw_out.reserve(4096);
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6000);
     bool timed_out = false;
 
     while (true) {
