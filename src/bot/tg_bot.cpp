@@ -184,19 +184,14 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
             file_id_out = a.at("thumbnail").at("file_id").as_str();
         }
     } else if (msg.has("video_note") && msg.at("video_note").is_object()) {
-        const auto& vn = msg.at("video_note");
-        out.file_unique_id = vn.at("file_unique_id").as_str();
-        if (vn.has("thumbnail") && vn.at("thumbnail").is_object()) {
-            out.has_image = true;
-            file_id_out = vn.at("thumbnail").at("file_id").as_str();
+        // NEVER visually embed video_note thumbnails (same person recording two voice-video circles
+        // always matches their own face/room!). Only track exact file_unique_id for FORWARDED circles.
+        if (out.is_forwarded) {
+            out.file_unique_id = msg.at("video_note").at("file_unique_id").as_str();
         }
     } else if (msg.has("sticker") && msg.at("sticker").is_object()) {
-        const auto& st = msg.at("sticker");
-        out.file_unique_id = st.at("file_unique_id").as_str();
-        if (st.has("thumbnail") && st.at("thumbnail").is_object()) {
-            out.has_image = true;
-            file_id_out = st.at("thumbnail").at("file_id").as_str();
-        }
+        // Ignore reaction stickers (people reuse the same stickers constantly; not reposted news/memes)
+        if (out.raw_text.empty() && out.canonical_urls.empty()) return false;
     }
     return true;
 }
