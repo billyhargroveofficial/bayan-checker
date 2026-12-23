@@ -213,8 +213,18 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
 
 void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string& file_id) {
     bool is_e2e_dm = (cfg_.e2e_dm_user_id != 0 && post.chat_id == cfg_.e2e_dm_user_id);
-    // React on forwards/reposts AND on any image post (catches screenshots/memes even without forward header!)
-    bool should_react = is_e2e_dm || (!cfg_.only_forwards) || post.is_forwarded || post.has_image;
+    // Standard reaction scope: forwards/reposts, any image/screenshot, or external links
+    bool has_external_url = !post.canonical_urls.empty();
+    if (has_external_url && post.chat_id < -1000000000000LL) {
+        // Ignore self-links quoting messages inside the same chat (t.me/c/<this_chat>/...)
+        std::string self_prefix = "t.me/c/" + std::to_string(-(post.chat_id + 1000000000000LL)) + "/";
+        bool any_non_self = false;
+        for (const auto& u : post.canonical_urls) {
+            if (u.find(self_prefix) == std::string::npos) { any_non_self = true; break; }
+        }
+        has_external_url = any_non_self;
+    }
+    bool should_react = is_e2e_dm || (!cfg_.only_forwards) || post.is_forwarded || post.has_image || has_external_url;
 
     // For non-forwarded chatter in groups without media/links and < 50 chars, skip completely
     if (!should_react && !post.has_image && post.canonical_urls.empty() && post.raw_text.size() < 50) {
@@ -232,13 +242,19 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
     auto res = clf_.classify(post, true, cfg_.tau_override, grace);
     cache_.prune(post.ts);
 
-    if (should_react && res.cls != BayanClass::Norm) {
+    // Also catch blatant copy-pasted news snippets (>= 100 bytes without forward header)
+    // using a strict high-precision bar (p_bayan >= 0.90 && cos_t >= 0.92).
+    bool copypaste_bayan = (!should_react && post.raw_text.size() >= 100 &&
+                            res.cls != BayanClass::Norm && res.p_bayan >= 0.90f && res.best_cos_t >= 0.92f);
+
+    if ((should_react || copypaste_bayan) && res.cls != BayanClass::Norm) {
         send_bayan_reply(post, res);
-    } else if (post.is_forwarded || post.has_image || is_e2e_dm) {
+    } else if (post.is_forwarded || post.has_image || has_external_url || is_e2e_dm) {
         std::fprintf(stdout,
-            "[CHECK] chat=%lld msg=%lld fwd=%d img=%d cls=0(норм) p_bayan=%.3f cosT=%.3f cosV=%.3f reason=%s %.1fms\n",
+            "[CHECK] chat=%lld msg=%lld fwd=%d img=%d url=%d cls=0(норм) p_bayan=%.3f cosT=%.3f cosV=%.3f reason=%s %.1fms\n",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
-            post.is_forwarded ? 1 : 0, post.has_image ? 1 : 0, res.p_bayan, res.best_cos_t, res.best_cos_v,
+            post.is_forwarded ? 1 : 0, post.has_image ? 1 : 0, has_external_url ? 1 : 0,
+            res.p_bayan, res.best_cos_t, res.best_cos_v,
             res.reason.c_str(), res.latency_total_ms);
         std::fflush(stdout);
     }

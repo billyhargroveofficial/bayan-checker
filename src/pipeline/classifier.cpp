@@ -209,10 +209,17 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
         bool cross_lingual_match = cross_script && cands[0].cos_t >= 0.91f && res.p_bayan >= 0.50f;
 
         if ((res.p_bayan >= tau && strong_evidence) || cross_lingual_match) {
-            int best_b = 1;
-            if (res.probs[2] > res.probs[best_b]) best_b = 2;
-            if (res.probs[3] > res.probs[best_b]) best_b = 3;
-            res.cls = static_cast<BayanClass>(best_b);
+            // Calibrate severity tier against actual 7-day repeat count & age so first same-day
+            // repost gets single 🪗 instead of jumping straight to 🪗🪗 on high cosine confidence.
+            int reps = std::max(1, stats.cnt_82);
+            double oldest_dt = std::max(cands[0].dt_sec, stats.first_dt);
+            if (reps >= 3 || (reps >= 2 && oldest_dt >= 3.0 * 86400.0)) {
+                res.cls = BayanClass::GigaBayan;
+            } else if (reps >= 2 || oldest_dt >= 86400.0) {
+                res.cls = BayanClass::SuperBayan;
+            } else {
+                res.cls = BayanClass::Bayan;
+            }
             res.reason = cross_lingual_match && res.p_bayan < tau ? "cross_lingual_bayan" : "neural_bayan";
         } else {
             res.cls = BayanClass::Norm;

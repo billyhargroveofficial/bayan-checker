@@ -34,7 +34,7 @@ Hand-tuned ARM64 NEON engine (`N8×K4` pre-packed `4×8` `vdotq_laneq_s32` SDOT 
 
 - **Tokenizer parity vs HF `AutoTokenizer`:** `500 / 500` (`100.00%` exact token ID match)
 - **C++20 `Q8_0` vs PyTorch FP32:** Text `min_cos = 0.999827`, Vision `min_cos = 0.998845`, FusionHead `max_prob_diff = 3e-7`
-- **Temporal Holdout (`1,486` examples):** **Macro-F1 = `0.9802`**, **Accuracy = `98.59%`**, **FPR(fresh) = `0.00%` (`945/945`)**, **ECE = `0.0114`**
+- **Temporal Holdout (`1,486` teacher/synthetic-labeled examples):** **Macro-F1 = `0.9802`**, **Accuracy = `98.59%`**, **FPR(fresh) = `0.00%` (`945/945`)**, **ECE = `0.0114`** *(note: offline holdout uses cross-encoder teacher labels + synthetic image augmentations; live production precision/recall on arbitrary user crops is tracked separately)*
 
 ## Quick Start
 
