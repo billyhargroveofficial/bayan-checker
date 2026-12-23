@@ -1,0 +1,15 @@
+build/
+build-*/
+*.byan
+*.pt
+*.npy
+*.db
+*.db-wal
+*.db-shm
+*.env
+bayan.env
+__pycache__/
+*.pyc
+.DS_Store
+out/
+data/

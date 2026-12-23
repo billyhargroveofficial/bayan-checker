@@ -1,0 +1,21 @@
+[Unit]
+Description=Bayan Checker C++20 Multimodal On-Device Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/bayan-checker
+EnvironmentFile=-/home/user/bayan-checker/bayan.env
+ExecStart=/home/user/bayan-checker/bayan-checker \
+    --mode bot \
+    --model /home/user/bayan-checker/parilka_bayan_q8_0.byan \
+    --db /home/user/bayan-checker/bayan_cache.db \
+    --chat-id 0 \
+    --threads 4
+Restart=always
+RestartSec=5
+MemoryHigh=384M
+MemoryMax=640M
+
+[Install]
+WantedBy=default.target
