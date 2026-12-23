@@ -281,7 +281,7 @@ int run_bench(BayanEngine& engine, int iters, bool also_scalar) {
     qp.canon_text = canonical_text(txt128);
     CacheStore::SearchStats st;
     bench_fn("7d RingBuffer Scan (2,000 posts)", [&]() {
-        auto c = tmp_cache.search_7d(qp, emb, true, nullptr, false, st);
+        auto c = tmp_cache.search_7d(qp, emb, true, nullptr, false, nullptr, false, st);
         (void)c;
     }, 30);
 

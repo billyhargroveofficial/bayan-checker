@@ -23,6 +23,7 @@ bool CacheStore::open(const std::string& db_path) {
         PRAGMA synchronous=NORMAL;
         PRAGMA temp_store=MEMORY;
         PRAGMA cache_size=-16000;
+        PRAGMA busy_timeout=3000;
         CREATE TABLE IF NOT EXISTS posts (
             chat_id INTEGER NOT NULL,
             msg_id INTEGER NOT NULL,
@@ -56,6 +57,21 @@ bool CacheStore::open(const std::string& db_path) {
         if (err) sqlite3_free(err);
         close();
         return false;
+    }
+    // Backwards-compatible v2 schema migrations (ignore error when column already exists)
+    const char* migrations[] = {
+        "ALTER TABLE posts ADD COLUMN cap_kind INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN ocr_tier INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN ocr_mean_conf REAL NOT NULL DEFAULT 0.0;",
+        "ALTER TABLE posts ADD COLUMN ocr_body_prefix TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE posts ADD COLUMN has_ocr INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN ocr_emb BLOB;",
+        "ALTER TABLE posts ADD COLUMN aspect_q8 INTEGER NOT NULL DEFAULT 0;",
+    };
+    for (const char* msql : migrations) {
+        char* merr = nullptr;
+        sqlite3_exec(db_, msql, nullptr, nullptr, &merr);
+        if (merr) sqlite3_free(merr);
     }
     return true;
 }
@@ -98,7 +114,8 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
     const char* sql =
         "SELECT chat_id, msg_id, ts, from_id, fwd_chat_id, fwd_msg_id, media_group_id, "
         "text_sha16, file_unique_id, canon_prefix, urls_joined, text_len, has_text, has_vis, "
-        "prev_bayan_class, dhash64, phash64, text_emb, vis_emb "
+        "prev_bayan_class, dhash64, phash64, text_emb, vis_emb, "
+        "cap_kind, ocr_tier, ocr_mean_conf, ocr_body_prefix, has_ocr, ocr_emb, aspect_q8 "
         "FROM posts WHERE ts >= ? ORDER BY ts ASC, msg_id ASC";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
@@ -128,7 +145,22 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
         if (e.has_vis && sqlite3_column_bytes(st, 18) == static_cast<int>(sizeof(float) * EMB_DIM)) {
             std::memcpy(e.vis_emb.data(), sqlite3_column_blob(st, 18), sizeof(float) * EMB_DIM);
         }
+        e.cap_kind = static_cast<uint8_t>(sqlite3_column_int(st, 19));
+        if (e.cap_kind == 0 && e.has_text) {
+            e.cap_kind = static_cast<uint8_t>(classify_caption(e.canon_prefix, !e.canonical_urls.empty()));
+        }
+        e.ocr_tier = static_cast<uint8_t>(sqlite3_column_int(st, 20));
+        e.ocr_mean_conf = static_cast<float>(sqlite3_column_double(st, 21));
+        if (auto* p = reinterpret_cast<const char*>(sqlite3_column_text(st, 22))) e.ocr_body_prefix = p;
+        e.has_ocr = static_cast<uint8_t>(sqlite3_column_int(st, 23));
+        if (e.has_ocr && sqlite3_column_bytes(st, 24) == static_cast<int>(sizeof(float) * EMB_DIM)) {
+            std::memcpy(e.ocr_emb.data(), sqlite3_column_blob(st, 24), sizeof(float) * EMB_DIM);
+        } else {
+            e.has_ocr = 0;
+        }
+        e.aspect_q8 = static_cast<uint16_t>(sqlite3_column_int(st, 25));
         ring_.push_back(std::move(e));
+        if (ring_.size() > MAX_RING_ENTRIES) ring_.pop_front();
     }
     sqlite3_finalize(st);
     return ring_.size();
@@ -136,14 +168,30 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
 
 void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
     std::lock_guard<std::mutex> lk(mu_);
-    ring_.push_back(entry);
+    // Upsert in ring_ when edited_message updates an existing (chat_id, msg_id)
+    bool updated = false;
+    if (entry.msg_id != 0) {
+        for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
+            if (it->chat_id == entry.chat_id && it->msg_id == entry.msg_id) {
+                *it = entry;
+                updated = true;
+                break;
+            }
+        }
+    }
+    if (!updated) {
+        ring_.push_back(entry);
+        while (ring_.size() > MAX_RING_ENTRIES) ring_.pop_front();
+    }
+
     if (persist_db && db_) {
         const char* sql =
             "INSERT OR REPLACE INTO posts "
             "(chat_id,msg_id,ts,from_id,fwd_chat_id,fwd_msg_id,media_group_id,"
             "text_sha16,file_unique_id,canon_prefix,urls_joined,text_len,has_text,has_vis,"
-            "prev_bayan_class,dhash64,phash64,text_emb,vis_emb) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+            "prev_bayan_class,dhash64,phash64,text_emb,vis_emb,"
+            "cap_kind,ocr_tier,ocr_mean_conf,ocr_body_prefix,has_ocr,ocr_emb,aspect_q8) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) == SQLITE_OK) {
             std::string uj = join_urls(entry.canonical_urls);
@@ -174,6 +222,17 @@ void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
             } else {
                 sqlite3_bind_null(st, 19);
             }
+            sqlite3_bind_int(st, 20, entry.cap_kind);
+            sqlite3_bind_int(st, 21, entry.ocr_tier);
+            sqlite3_bind_double(st, 22, entry.ocr_mean_conf);
+            sqlite3_bind_text(st, 23, entry.ocr_body_prefix.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(st, 24, entry.has_ocr);
+            if (entry.has_ocr) {
+                sqlite3_bind_blob(st, 25, entry.ocr_emb.data(), sizeof(float) * EMB_DIM, SQLITE_TRANSIENT);
+            } else {
+                sqlite3_bind_null(st, 25);
+            }
+            sqlite3_bind_int(st, 26, entry.aspect_q8);
             sqlite3_step(st);
             sqlite3_finalize(st);
         }
@@ -185,6 +244,16 @@ void CacheStore::prune(int64_t now_ts) {
     int64_t cutoff = now_ts - SEVEN_DAYS_SEC;
     while (!ring_.empty() && ring_.front().ts < cutoff) {
         ring_.pop_front();
+    }
+    // Periodically prune >14d rows from SQLite so flash/disk usage never grows unbounded
+    if (db_ && (now_ts - last_db_prune_ts_) >= 3600) {
+        last_db_prune_ts_ = now_ts;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, "DELETE FROM posts WHERE ts < ?", -1, &st, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(st, 1, now_ts - 2 * SEVEN_DAYS_SEC);
+            sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
     }
 }
 
@@ -204,7 +273,12 @@ bool CacheStore::lookup_vis_by_file_unique_id(
     std::array<float, EMB_DIM>& out_emb,
     uint64_t& out_dhash,
     uint64_t& out_phash,
-    uint16_t& out_aspect_q8) const {
+    uint16_t& out_aspect_q8,
+    OcrQualityTier& out_ocr_tier,
+    float& out_ocr_mean_conf,
+    std::string& out_ocr_body_prefix,
+    bool& out_has_ocr,
+    std::array<float, EMB_DIM>& out_ocr_emb) const {
     if (file_unique_id.empty()) return false;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
@@ -215,6 +289,11 @@ bool CacheStore::lookup_vis_by_file_unique_id(
                 out_dhash = it->dhash64;
                 out_phash = it->phash64;
                 out_aspect_q8 = it->aspect_q8;
+                out_ocr_tier = static_cast<OcrQualityTier>(it->ocr_tier);
+                out_ocr_mean_conf = it->ocr_mean_conf;
+                out_ocr_body_prefix = it->ocr_body_prefix;
+                out_has_ocr = (it->has_ocr != 0);
+                if (out_has_ocr) out_ocr_emb = it->ocr_emb;
                 return true;
             }
         }
@@ -223,12 +302,12 @@ bool CacheStore::lookup_vis_by_file_unique_id(
 }
 
 bool CacheStore::lookup_vis_by_perceptual(
+    int64_t chat_id,
     uint64_t dhash64, uint64_t phash64, uint16_t aspect_q8,
     std::array<float, EMB_DIM>& out_emb) const {
     if (dhash64 == 0 || phash64 == 0) return false;
     int dp = __builtin_popcountll(dhash64);
     int pp = __builtin_popcountll(phash64);
-    // Reject degenerate flat/solid images
     if (dp < 8 || dp > 56 || pp < 8 || pp > 56) return false;
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -236,16 +315,18 @@ bool CacheStore::lookup_vis_by_perceptual(
     int best_score = 1000;
     for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
         const auto& e = *it;
+        if (chat_id != 0 && e.chat_id != 0 && e.chat_id != chat_id) continue;
         if (!e.has_vis || e.vis_origin != 0 || e.dhash64 == 0 || e.phash64 == 0) continue;
         if (aspect_q8 != 0 && e.aspect_q8 != 0) {
             int diff = std::abs(static_cast<int>(aspect_q8) - static_cast<int>(e.aspect_q8));
-            if (diff * 100 > static_cast<int>(e.aspect_q8) * 8) continue; // >8% aspect change -> run DINOv2
+            if (diff * 100 > static_cast<int>(e.aspect_q8) * 5) continue;
         }
+        // Tightened: hd==0 && hp<=1 prevents same-template X-tweet perceptual collisions!
         int hd = __builtin_popcountll(dhash64 ^ e.dhash64);
-        if (hd > 2) continue;
+        if (hd > 0) continue;
         int hp = __builtin_popcountll(phash64 ^ e.phash64);
-        if (hp > 3) continue;
-        int sc = hd * 2 + hp;
+        if (hp > 1) continue;
+        int sc = hp;
         if (sc < best_score) {
             float n2 = dot_f32_f32(e.vis_emb.data(), e.vis_emb.data(), EMB_DIM);
             if (n2 > 0.25f) {
@@ -258,6 +339,47 @@ bool CacheStore::lookup_vis_by_perceptual(
     if (!best) return false;
     out_emb = best->vis_emb;
     return true;
+}
+
+bool CacheStore::find_best_d4_match(
+    int64_t chat_id, int64_t now_ts, int64_t exclude_msg_id,
+    const std::string& media_group_id,
+    const uint64_t phash_d4[8],
+    int& out_d4_idx, bool& out_invert, float& out_sim) const {
+    out_d4_idx = 0;
+    out_invert = false;
+    out_sim = 0.0f;
+    if (phash_d4[0] == 0) return false;
+    int pp0 = __builtin_popcountll(phash_d4[0]);
+    if (pp0 < 8 || pp0 > 56) return false;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : ring_) {
+        if (chat_id != 0 && e.chat_id != 0 && e.chat_id != chat_id) continue;
+        if (exclude_msg_id != 0 && e.msg_id == exclude_msg_id) continue;
+        if (!media_group_id.empty() && e.media_group_id == media_group_id) continue;
+        if (!e.has_vis || e.phash64 == 0) continue;
+        double dt = static_cast<double>(now_ts - e.ts);
+        if (dt < 0.0 || dt > static_cast<double>(SEVEN_DAYS_SEC)) continue;
+        int ep = __builtin_popcountll(e.phash64);
+        if (ep < 8 || ep > 56) continue;
+
+        for (int k = 0; k < 8; ++k) {
+            float s_norm = hamming_sim64(phash_d4[k], e.phash64);
+            if (s_norm > out_sim) {
+                out_sim = s_norm;
+                out_d4_idx = k;
+                out_invert = false;
+            }
+            float s_inv = hamming_sim64(~phash_d4[k], e.phash64);
+            if (s_inv > out_sim) {
+                out_sim = s_inv;
+                out_d4_idx = k;
+                out_invert = true;
+            }
+        }
+    }
+    return out_sim > 0.0f;
 }
 
 bool CacheStore::lookup_text_by_exact(
@@ -283,6 +405,7 @@ std::vector<CandidateMatch> CacheStore::search_7d(
     const LogicalPost& post,
     const float* text_emb, bool has_text,
     const float* vis_emb, bool has_vis,
+    const float* ocr_emb, bool has_ocr,
     SearchStats& out_stats,
     double same_sender_grace_sec) const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -301,15 +424,33 @@ std::vector<CandidateMatch> CacheStore::search_7d(
         if (dt < 0.0 || dt > static_cast<double>(SEVEN_DAYS_SEC)) continue;
 
         bool same_sender = (post.from_id != 0 && e.from_id == post.from_id);
-        // Same-user rapid double-tap grace (disabled when same_sender_grace_sec <= 0)
         if (same_sender && same_sender_grace_sec > 0.0 && dt < same_sender_grace_sec) continue;
 
-        float cos_t = (has_text && e.has_text && text_emb) ? dot_f32_f32(text_emb, e.text_emb.data(), EMB_DIM) : 0.0f;
-        float cos_v = (has_vis && e.has_vis && vis_emb) ? dot_f32_f32(vis_emb, e.vis_emb.data(), EMB_DIM) : 0.0f;
+        float cos_t = (has_text && e.has_text && text_emb)
+                          ? dot_f32_f32(text_emb, e.text_emb.data(), EMB_DIM) : 0.0f;
+        float cos_v = (has_vis && e.has_vis && vis_emb)
+                          ? dot_f32_f32(vis_emb, e.vis_emb.data(), EMB_DIM) : 0.0f;
+        float cos_ocr = (has_ocr && e.has_ocr && ocr_emb)
+                            ? dot_f32_f32(ocr_emb, e.ocr_emb.data(), EMB_DIM) : 0.0f;
+
+        // Cross-modal similarity: ONLY Editorial user text <-> Usable+ OCR (prevents stub-caption cross-modal FP)
+        float cos_xm = 0.0f;
+        if (has_text && post.cap_kind == CaptionKind::Editorial && text_emb && e.has_ocr &&
+            e.ocr_tier >= static_cast<uint8_t>(OcrQualityTier::Usable)) {
+            cos_xm = std::max(cos_xm, dot_f32_f32(text_emb, e.ocr_emb.data(), EMB_DIM));
+        }
+        if (has_ocr && post.ocr_tier >= OcrQualityTier::Usable && ocr_emb && e.has_text &&
+            e.cap_kind == static_cast<uint8_t>(CaptionKind::Editorial)) {
+            cos_xm = std::max(cos_xm, dot_f32_f32(ocr_emb, e.text_emb.data(), EMB_DIM));
+        }
+
         float psim = 0.0f;
         if (has_vis && e.has_vis && post.dhash64 != 0 && e.dhash64 != 0) {
-            psim = std::max(hamming_sim64(post.dhash64, e.dhash64),
-                            (post.phash64 && e.phash64) ? hamming_sim64(post.phash64, e.phash64) : 0.0f);
+            psim = hamming_sim64(post.dhash64, e.dhash64);
+            if (post.phash64 && e.phash64) {
+                psim = std::max(psim, hamming_sim64(post.phash64, e.phash64));
+                psim = std::max(psim, hamming_sim64(~post.phash64, e.phash64)); // catches color inversion!
+            }
         }
 
         bool ex_txt = (!post.text_sha16.empty() && post.text_sha16 == e.text_sha16);
@@ -326,32 +467,41 @@ std::vector<CandidateMatch> CacheStore::search_7d(
             }
         }
 
-        // URL-only / stub-caption guardrail: if a post is primarily a link (short non-URL canon_text < 55 bytes)
-        // and both posts carry DIFFERENT canonical URLs, do NOT treat URL-format similarity as a text duplicate!
+        // URL-only / stub-caption guardrail: different URLs + short non-URL text -> never text-match
         if (!url_m && !post.canonical_urls.empty() && !e.canonical_urls.empty() &&
             (post.canon_text.size() < 55 || e.canon_prefix.size() < 55)) {
             cos_t = 0.0f;
             ex_txt = false;
         }
-        // Also if post has URLs and almost no real non-URL text (< 25 bytes), require exact URL or visual match
         if (!url_m && !post.canonical_urls.empty() && post.canon_text.size() < 25) {
+            cos_t = 0.0f;
+            ex_txt = false;
+        }
+        // Stub-caption trap guardrail (M32-M35): two DIFFERENT images (cosV < 0.72) sharing only a Stub caption
+        if (has_vis && e.has_vis && cos_v < 0.72f &&
+            (post.cap_kind == CaptionKind::Stub || e.cap_kind == static_cast<uint8_t>(CaptionKind::Stub)) &&
+            cos_ocr < 0.88f) {
             cos_t = 0.0f;
             ex_txt = false;
         }
 
         float sim_comb = 0.0f;
-        if (has_text && e.has_text && has_vis && e.has_vis) {
-            sim_comb = std::max(cos_t, cos_v) + 0.15f * std::min(cos_t, cos_v);
-        } else if (has_text && e.has_text) {
-            sim_comb = cos_t;
+        float best_text_channel = std::max({cos_t, cos_ocr, cos_xm});
+        if ((has_text || has_ocr) && (e.has_text || e.has_ocr) && has_vis && e.has_vis) {
+            sim_comb = std::max(best_text_channel, cos_v) + 0.15f * std::min(best_text_channel, cos_v);
         } else if (has_vis && e.has_vis) {
             sim_comb = cos_v;
+        } else {
+            sim_comb = best_text_channel;
         }
-        float effective_sim = std::max({sim_comb, ex_txt ? 1.0f : 0.0f, ex_med ? 1.0f : 0.0f,
-                                        same_fwd_id ? 1.0f : 0.0f, url_m ? 1.0f : 0.0f});
+        float effective_sim = std::max({sim_comb, cos_ocr, cos_xm, ex_txt ? 1.0f : 0.0f,
+                                        ex_med ? 1.0f : 0.0f, same_fwd_id ? 1.0f : 0.0f,
+                                        url_m ? 1.0f : 0.0f});
 
         if (cos_t > out_stats.max_cos_t) out_stats.max_cos_t = cos_t;
         if (cos_v > out_stats.max_cos_v) out_stats.max_cos_v = cos_v;
+        if (cos_ocr > out_stats.max_cos_ocr) out_stats.max_cos_ocr = cos_ocr;
+        if (cos_xm > out_stats.max_cos_xm) out_stats.max_cos_xm = cos_xm;
         if (psim > out_stats.max_phash_sim) out_stats.max_phash_sim = psim;
 
         if (effective_sim >= 0.75f) out_stats.cnt_75++;
@@ -368,7 +518,15 @@ std::vector<CandidateMatch> CacheStore::search_7d(
         if (effective_sim >= 0.88f) out_stats.cnt_88++;
         if (effective_sim >= 0.94f) out_stats.cnt_94++;
 
-        // Only keep plausible candidates to sort
+        // True duplicate counter immune to USER2-small 0.79 random-pair anisotropy!
+        bool is_true_dup = ex_txt || ex_med || url_m || same_fwd_id ||
+                           cos_t >= 0.895f || cos_v >= 0.87f ||
+                           cos_ocr >= 0.895f || cos_xm >= 0.88f;
+        if (is_true_dup) {
+            out_stats.cnt_dup++;
+            if (dt > out_stats.dup_first_dt) out_stats.dup_first_dt = dt;
+        }
+
         if (effective_sim >= 0.45f || psim >= 0.82f || all.size() < TOP_K) {
             CandidateMatch cm;
             cm.msg_id = e.msg_id;
@@ -376,6 +534,8 @@ std::vector<CandidateMatch> CacheStore::search_7d(
             cm.rank_score = effective_sim;
             cm.cos_t = cos_t;
             cm.cos_v = cos_v;
+            cm.cos_ocr = cos_ocr;
+            cm.cos_xm = cos_xm;
             cm.phash_sim = psim;
             cm.exact_text = ex_txt;
             cm.exact_media = ex_med;
@@ -386,6 +546,7 @@ std::vector<CandidateMatch> CacheStore::search_7d(
             cm.dt_sec = dt;
             cm.has_text = e.has_text;
             cm.has_vis = e.has_vis;
+            cm.has_ocr = e.has_ocr;
             cm.text_len = e.text_len;
             cm.entry = &e;
             all.push_back(cm);
@@ -400,7 +561,6 @@ std::vector<CandidateMatch> CacheStore::search_7d(
     });
     if (all.size() > TOP_K) all.resize(TOP_K);
 
-    // Compute trigram Jaccard only for Top-K winners
     for (auto& cm : all) {
         if (cm.entry && !post.canon_text.empty() && !cm.entry->canon_prefix.empty()) {
             cm.trigram_jacc = trigram_jaccard(post.canon_text, cm.entry->canon_prefix);

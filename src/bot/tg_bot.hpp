@@ -10,18 +10,23 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace bayan {
 
 struct BotConfig {
     std::string token;
-    int64_t allowed_chat_id = 0; // 0 = allow any group/supergroup
+    int64_t allowed_chat_id = 0; // 0 = allow any group/supergroup (NEVER random private DMs!)
     int64_t e2e_dm_user_id = 0;  // Optional: allow private DM E2E testing (set via BAYAN_E2E_DM_USER_ID)
     bool shadow_mode = false;    // log verdicts without sending replies
-    bool only_forwards = true;   // trigger replies only on reposts/forwards from other chats/channels
+    bool only_forwards = true;   // trigger replies only on reposts/forwards/images/links
     bool show_origin_link = false;
     float tau_override = -1.0f;
-    double same_sender_grace_sec = 60.0;
+    double same_sender_grace_sec = 20.0;
+    int max_album_items = 10;
+    int64_t stale_reply_max_age_sec = 600;
 };
 
 class TelegramBotRunner {
@@ -32,26 +37,39 @@ public:
     int run(std::atomic<bool>& stop_flag);
 
 private:
+    struct MediaAttachment {
+        int64_t msg_id = 0;
+        std::string file_id;
+        std::string file_unique_id;
+        bool has_image = false;
+    };
+
     struct PendingAlbum {
         LogicalPost post;
-        std::string best_file_id;
-        int best_file_pixels = 0;
+        std::vector<MediaAttachment> items;
+        std::chrono::steady_clock::time_point first_seen;
         std::chrono::steady_clock::time_point last_update;
     };
 
-    bool parse_message(const Json& msg, LogicalPost& out, std::string& file_id_out);
+    bool parse_message(const Json& msg, LogicalPost& out, std::string& file_id_out, bool is_edit = false);
     bool download_tg_file(const std::string& file_id, std::vector<uint8_t>& out_bytes);
     void enrich_x_links(LogicalPost& post, std::vector<std::vector<uint8_t>>& extra_images);
-    void handle_logical_post(LogicalPost& post, const std::string& file_id);
+    void handle_logical_post(LogicalPost& post, const std::string& file_id, bool is_edit = false);
+    void handle_album(PendingAlbum& pa);
     void send_bayan_reply(const LogicalPost& post, const BayanResult& res);
-    bool rate_limit_allow();
+    bool rate_limit_allow(int64_t chat_id);
+    bool already_replied(int64_t chat_id, int64_t msg_id) const;
+    void mark_replied(int64_t chat_id, int64_t msg_id);
 
     BayanClassifier& clf_;
     CacheStore& cache_;
     BotConfig cfg_;
     HttpClient http_;
     std::map<std::string, PendingAlbum> albums_;
-    std::deque<std::chrono::steady_clock::time_point> sent_times_;
+    std::unordered_map<int64_t, std::deque<std::chrono::steady_clock::time_point>> sent_times_by_chat_;
+    std::chrono::steady_clock::time_point flood_wait_until_{};
+    std::deque<uint64_t> replied_fifo_;
+    std::unordered_set<uint64_t> replied_set_;
 };
 
 } // namespace bayan

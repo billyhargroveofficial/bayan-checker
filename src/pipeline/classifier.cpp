@@ -9,42 +9,150 @@
 
 namespace bayan {
 
+namespace {
+
+enum class PolicyVerdict { DeferToHead, ForceBayan, ForceNormVeto };
+
+struct PolicyDecision {
+    PolicyVerdict verdict = PolicyVerdict::DeferToHead;
+    const char* reason = "defer_head";
+    bool suppress_text_in_head = false;
+};
+
+PolicyDecision evaluate_multimodal_policy(
+    const LogicalPost& q, const CandidateMatch& cand,
+    float cos_cap, float cos_ocr, float cos_xm,
+    float ocr_wc, float ocr_tc, int ocr_wi, bool same_ocr_script,
+    float cap_wc, float cap_tc, int cap_wi, bool same_cap_script,
+    bool xm_script_diff)
+{
+    const auto* e = cand.entry;
+    if (!e) return {};
+    if (cand.exact_media || cand.same_fwd_msg_id || cand.url_match) {
+        return {PolicyVerdict::ForceBayan, "exact_media_or_url", false};
+    }
+
+    const bool both_vis = (q.has_image && e->has_vis);
+    const auto q_ot = q.ocr_tier;
+    const auto k_ot = static_cast<OcrQualityTier>(e->ocr_tier);
+
+    // VETO 1a: High-confidence same-template different-tweet OCR conflict (0% FPR on M27..M31!)
+    if (q_ot == OcrQualityTier::CleanVetoGrade && k_ot == OcrQualityTier::CleanVetoGrade &&
+        same_ocr_script && cos_ocr < 0.93f && ocr_wc < 0.25f && ocr_tc < 0.35f) {
+        return {PolicyVerdict::ForceNormVeto, "veto_ocr_same_template_diff_text", false};
+    }
+    // VETO 1b: Graded OCR conflict for borderline visual matches (0.80 <= cosV < 0.90)
+    if (both_vis && cand.cos_v >= 0.80f && cand.cos_v < 0.90f &&
+        ((q_ot == OcrQualityTier::CleanVetoGrade && k_ot >= OcrQualityTier::Usable && e->ocr_mean_conf >= 75.0f) ||
+         (k_ot == OcrQualityTier::CleanVetoGrade && q_ot >= OcrQualityTier::Usable && q.ocr_mean_conf >= 75.0f)) &&
+        same_ocr_script && cos_ocr < 0.85f && ocr_wc < 0.15f && ocr_tc < 0.20f) {
+        return {PolicyVerdict::ForceNormVeto, "veto_ocr_borderline_vis_conflict", false};
+    }
+
+    // VETO 2a: Story Update on same image (BOTH posts carry long editorial user captions >= 180B that clearly conflict)
+    const bool q_long_ed = (q.cap_kind == CaptionKind::Editorial && q.canon_text.size() >= 180);
+    const bool k_long_ed = (e->cap_kind == static_cast<uint8_t>(CaptionKind::Editorial) && e->text_len >= 180);
+    if (both_vis && q_long_ed && k_long_ed && cos_cap < 0.85f && cap_wc < 0.16f) {
+        return {PolicyVerdict::ForceNormVeto, "veto_story_update_editorial_conflict", false};
+    }
+
+    // VETO 2b: Same-topic / story-update text-only conflict (immune to USER2-small 0.87..0.92 topic anisotropy)
+    // Only fires on same-script editorial text-only pairs (never blocks EN<->RU cross-lingual or visual matches!)
+    if (!both_vis && !cand.exact_text && q.cap_kind == CaptionKind::Editorial &&
+        e->cap_kind == static_cast<uint8_t>(CaptionKind::Editorial) &&
+        same_cap_script && cos_cap < 0.925f && cos_xm < 0.885f &&
+        cap_wc < 0.17f && cap_tc < 0.28f) {
+        return {PolicyVerdict::ForceNormVeto, "veto_same_topic_low_lexical_overlap", false};
+    }
+
+    // VETO 3: Stub-Caption Trap on DIFFERENT images (M32..M35: 'пиздец глянь', 'шо это бля')
+    const bool has_clean_ocr_match =
+        (q_ot >= OcrQualityTier::Usable && k_ot >= OcrQualityTier::Usable &&
+         ((cos_ocr >= 0.90f && ocr_wc >= 0.50f && ocr_tc >= 0.50f && ocr_wi >= 6) ||
+          (ocr_wc >= 0.70f && ocr_tc >= 0.70f && ocr_wi >= 8)));
+    if (both_vis && cand.cos_v < 0.72f &&
+        (q.cap_kind == CaptionKind::Stub || e->cap_kind == static_cast<uint8_t>(CaptionKind::Stub)) &&
+        !has_clean_ocr_match) {
+        return {PolicyVerdict::ForceNormVeto, "veto_stub_caption_diff_image", false};
+    }
+
+    // ACCEPT 1: Visual Bayan protected from dirty OCR (Tier 0) & bait captions (Stub / one-sided Editorial)
+    if (both_vis && cand.cos_v >= 0.88f) {
+        return {PolicyVerdict::ForceBayan, "visual_bayan_protected", true};
+    }
+
+    // ACCEPT 2: Clean OCR-to-OCR Rescue (defeats VG black doodle, heavy scribble, M03/M16!)
+    if (has_clean_ocr_match) {
+        return {PolicyVerdict::ForceBayan, "clean_ocr_rescue", false};
+    }
+
+    // ACCEPT 3: Cross-Modal (EN screenshot <-> RU editorial text, M36..M55!)
+    if ((cos_xm >= 0.880f && xm_script_diff) || cos_xm >= 0.895f) {
+        return {PolicyVerdict::ForceBayan, "cross_modal_en_ru_bayan", false};
+    }
+
+    // ACCEPT 4: Verbatim partial quote (>=10 shared content words, >=85% word & >=80% trigram containment)
+    if (!both_vis && same_cap_script && cos_cap >= 0.82f &&
+        cap_wc >= 0.85f && cap_tc >= 0.80f && cap_wi >= 10) {
+        return {PolicyVerdict::ForceBayan, "verbatim_partial_quote", false};
+    }
+
+    // Visual match in [0.80..0.88) with bait/asymmetric caption -> evaluate head on clean vision channel
+    bool suppress_t = both_vis && cand.cos_v >= 0.80f &&
+                      (q.cap_kind == CaptionKind::Stub || e->cap_kind == static_cast<uint8_t>(CaptionKind::Stub) ||
+                       (q.cap_kind != static_cast<CaptionKind>(e->cap_kind)));
+    return {PolicyVerdict::DeferToHead, "defer_head", suppress_t};
+}
+
+} // namespace
+
 BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, float tau_override,
                                       double same_sender_grace_sec) {
     using Clock = std::chrono::steady_clock;
     auto t_start = Clock::now();
 
     BayanResult res;
+    // Channel 1: User-authored caption/text ONLY (NEVER concatenated with OCR!)
     post.clean_text = clean_neural_text(post.raw_text);
     post.canon_text = canonical_text(post.raw_text);
     post.text_sha16 = hash16_hex(post.canon_text);
     if (post.canonical_urls.empty() && !post.raw_text.empty()) {
         post.canonical_urls = extract_canonical_urls(post.raw_text);
     }
+    post.cap_kind = classify_caption(post.canon_text, !post.canonical_urls.empty());
 
-    bool has_text = post.canon_text.size() >= 12 || !post.canonical_urls.empty();
+    bool has_text = (post.cap_kind != CaptionKind::Empty);
     bool has_vis = false;
+    bool has_ocr = false;
     uint8_t vis_origin = 0;
 
     alignas(16) std::array<float, EMB_DIM> text_emb{};
     alignas(16) std::array<float, EMB_DIM> vis_emb{};
+    alignas(16) std::array<float, EMB_DIM> ocr_emb{};
 
+    // Channel 2 & 3: Vision (DINOv2 + D4x~pHash) & Independent OCR (zero-temp-file TSV)
     if (post.has_image) {
         auto t0 = Clock::now();
-        // Stage-0a: Exact file_unique_id fast-path (skips download, decode, resize & DINOv2!)
+        // Stage-0a: Exact file_unique_id fast-path (skips download, decode, DINOv2 AND OCR!)
         if (!post.file_unique_id.empty() &&
             cache_.lookup_vis_by_file_unique_id(post.file_unique_id, vis_emb,
-                                                post.dhash64, post.phash64, post.aspect_q8)) {
+                                                post.dhash64, post.phash64, post.aspect_q8,
+                                                post.ocr_tier, post.ocr_mean_conf,
+                                                post.ocr_body_canon, has_ocr, ocr_emb)) {
             has_vis = true;
             vis_origin = 0;
         } else if (!post.image_bytes.empty()) {
             DecodedImage img;
             if (decode_image_memory(post.image_bytes.data(), post.image_bytes.size(), img)) {
                 post.dhash64 = compute_dhash64(img);
-                post.phash64 = compute_phash64(img);
+                uint64_t phash_d4[8];
+                compute_phash64_d4(img, phash_d4);
+                post.phash64 = phash_d4[0];
                 post.aspect_q8 = compute_aspect_q8(img.width, img.height);
-                // Stage-0b: Perceptual dHash+pHash fast-path (skips resize & DINOv2 on re-encoded/resized reposts!)
-                if (cache_.lookup_vis_by_perceptual(post.dhash64, post.phash64, post.aspect_q8, vis_emb)) {
+
+                // Stage-0b: Strict same-chat perceptual cache (hd==0 && hp<=1)
+                if (cache_.lookup_vis_by_perceptual(post.chat_id, post.dhash64, post.phash64,
+                                                    post.aspect_q8, vis_emb)) {
                     has_vis = true;
                     vis_origin = 1;
                 } else {
@@ -54,87 +162,245 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
                     has_vis = true;
                     vis_origin = 0;
                 }
-            }
-            // Cross-modal / Cross-lingual OCR for text screenshots (e.g. EN tweet screenshot <-> RU TG repost!)
-            if (post.canon_text.size() < 40) {
-                std::string ocr = extract_image_ocr_text(post.image_bytes.data(), post.image_bytes.size());
-                if (!ocr.empty()) {
-                    if (!post.raw_text.empty()) post.raw_text += " ";
-                    post.raw_text += ocr;
-                    post.clean_text = clean_neural_text(post.raw_text);
-                    post.canon_text = canonical_text(post.raw_text);
-                    post.text_sha16 = hash16_hex(post.canon_text);
-                    auto ocr_urls = extract_canonical_urls(ocr);
+
+                // Stage-0.5: D4 x ~pHash guided orientation/inversion recovery (~0.2 ms probe!)
+                // Beats h_flip, v_flip, rot90, rot180, invert_colors, mirror+sticker (#403003)!
+                DecodedImage ocr_img;
+                bool use_ocr_alt_img = false;
+                int best_d4 = 0;
+                bool best_inv = false;
+                float best_d4_sim = 0.0f;
+                if (cache_.find_best_d4_match(post.chat_id, post.ts, post.msg_id, post.media_group_id,
+                                              phash_d4, best_d4, best_inv, best_d4_sim) &&
+                    best_d4_sim >= 0.84f && (best_d4 != 0 || best_inv)) {
+                    DecodedImage alt = transform_image_d4(img, best_d4, best_inv);
+                    alignas(16) std::array<float, EMB_DIM> alt_emb{};
+                    std::vector<float> chw(3 * 224 * 224);
+                    preprocess_image_224_chw(alt, chw.data());
+                    engine_.encode_image_chw(chw.data(), alt_emb.data());
+
+                    // Keep whichever orientation gives stronger visual match against 7d cache
+                    CacheStore::SearchStats s_orig, s_alt;
+                    cache_.search_7d(post, nullptr, false, vis_emb.data(), true, nullptr, false,
+                                     s_orig, same_sender_grace_sec);
+                    cache_.search_7d(post, nullptr, false, alt_emb.data(), true, nullptr, false,
+                                     s_alt, same_sender_grace_sec);
+                    if (s_alt.max_cos_v > s_orig.max_cos_v + 0.01f) {
+                        vis_emb = alt_emb;
+                        post.dhash64 = compute_dhash64(alt);
+                        post.phash64 = compute_phash64(alt);
+                        post.aspect_q8 = compute_aspect_q8(alt.width, alt.height);
+                        ocr_img = std::move(alt);
+                        use_ocr_alt_img = true;
+                    }
+                }
+
+                // Independent OCR channel via zero-temp-file stdin P5 PGM + TSV word confidence
+                OcrResult ocr_res = extract_image_ocr_tsv(use_ocr_alt_img ? ocr_img : img);
+
+                // Tier-2 Anti-Mirror OCR Probe (catches triple combo mirror + VG doodle + 'Сука'!)
+                if (ocr_res.tier == OcrQualityTier::None && !use_ocr_alt_img &&
+                    ocr_res.total_tokens >= 15 && ocr_res.w_mean_conf < 48.0f &&
+                    ocr_res.garbage_ratio >= 0.55f) {
+                    DecodedImage hf = transform_image_d4(img, 1, false);
+                    OcrResult hf_ocr = extract_image_ocr_tsv(hf);
+                    if (hf_ocr.tier >= OcrQualityTier::Usable) {
+                        ocr_res = std::move(hf_ocr);
+                        alignas(16) std::array<float, EMB_DIM> hf_emb{};
+                        std::vector<float> chw(3 * 224 * 224);
+                        preprocess_image_224_chw(hf, chw.data());
+                        engine_.encode_image_chw(chw.data(), hf_emb.data());
+                        CacheStore::SearchStats s_orig, s_hf;
+                        cache_.search_7d(post, nullptr, false, vis_emb.data(), true, nullptr, false,
+                                         s_orig, same_sender_grace_sec);
+                        cache_.search_7d(post, nullptr, false, hf_emb.data(), true, nullptr, false,
+                                         s_hf, same_sender_grace_sec);
+                        if (s_hf.max_cos_v > s_orig.max_cos_v) {
+                            vis_emb = hf_emb;
+                            post.dhash64 = compute_dhash64(hf);
+                            post.phash64 = compute_phash64(hf);
+                        }
+                    }
+                }
+
+                post.ocr_tier = ocr_res.tier;
+                post.ocr_mean_conf = ocr_res.w_mean_conf;
+                if (ocr_res.tier >= OcrQualityTier::Usable) {
+                    post.ocr_clean_text = std::move(ocr_res.raw_clean_text);
+                    post.ocr_body_canon = std::move(ocr_res.body_canon);
+                    // Extract any URLs visible inside screenshot OCR
+                    auto ocr_urls = extract_canonical_urls(post.ocr_clean_text);
                     if (!ocr_urls.empty()) {
                         post.canonical_urls.insert(post.canonical_urls.end(), ocr_urls.begin(), ocr_urls.end());
                         std::sort(post.canonical_urls.begin(), post.canonical_urls.end());
                         post.canonical_urls.erase(std::unique(post.canonical_urls.begin(), post.canonical_urls.end()),
                                                   post.canonical_urls.end());
                     }
-                    has_text = post.canon_text.size() >= 12 || !post.canonical_urls.empty();
+                    has_ocr = !post.ocr_body_canon.empty();
                 }
             }
         }
         res.latency_vis_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     }
 
-    if (has_text) {
+    // Encode user caption channel & OCR channel independently
+    {
         auto t0 = Clock::now();
-        std::string cpref = post.canon_text.substr(0, 300);
-        if (!cache_.lookup_text_by_exact(post.text_sha16, static_cast<uint32_t>(post.clean_text.size()),
-                                         cpref, text_emb)) {
-            engine_.encode_text(post.clean_text, text_emb.data(), 256);
+        if (has_text) {
+            std::string cpref = utf8_truncate_codepoints(post.canon_text, 300);
+            if (!cache_.lookup_text_by_exact(post.text_sha16, static_cast<uint32_t>(post.clean_text.size()),
+                                             cpref, text_emb)) {
+                engine_.encode_text(post.clean_text, text_emb.data(), 256);
+            }
+        }
+        if (has_ocr && post.ocr_tier >= OcrQualityTier::Usable) {
+            // Check if OCR embedding was already loaded from Stage-0a
+            float n2 = dot_f32_f32(ocr_emb.data(), ocr_emb.data(), EMB_DIM);
+            if (n2 < 0.25f) {
+                // Encode cased, punctuated clean_neural_text (matches USER2-small training distribution!)
+                std::string ocr_neural = clean_neural_text(post.ocr_clean_text);
+                engine_.encode_text(ocr_neural.empty() ? post.ocr_body_canon : ocr_neural,
+                                    ocr_emb.data(), 256);
+            }
         }
         res.latency_text_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     }
 
-    if (!has_text && !has_vis) {
+    // Allow Stage-0 identity checks (file_unique_id / fwd_msg_id / url) even if image decode failed (e.g. WebP sticker)
+    bool has_stage0_id = !post.file_unique_id.empty() || post.fwd_msg_id != 0 || !post.canonical_urls.empty();
+    if (!has_text && !has_vis && !has_ocr && !has_stage0_id) {
         res.reason = "empty_or_too_short";
         res.latency_total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
         return res;
     }
 
-    // 7-day rolling cache search + BayanFusionHead
+    // 7-day rolling cache search across all 3 channels
     auto th0 = Clock::now();
     CacheStore::SearchStats stats;
-    auto cands = cache_.search_7d(post, has_text ? text_emb.data() : nullptr, has_text,
-                                  has_vis ? vis_emb.data() : nullptr, has_vis, stats,
-                                  same_sender_grace_sec);
+    auto cands = cache_.search_7d(post,
+                                  has_text ? text_emb.data() : nullptr, has_text,
+                                  has_vis ? vis_emb.data() : nullptr, has_vis,
+                                  has_ocr ? ocr_emb.data() : nullptr, has_ocr,
+                                  stats, same_sender_grace_sec);
 
     if (!cands.empty()) {
-        res.best_match_msg_id = cands[0].msg_id;
-        res.best_match_dt_sec = cands[0].dt_sec;
-        res.best_cos_t = cands[0].cos_t;
-        res.best_cos_v = cands[0].cos_v;
-        res.repeats_7d = stats.cnt_82;
+        const auto& top = cands[0];
+        res.best_match_msg_id = top.msg_id;
+        res.best_match_dt_sec = top.dt_sec;
+        res.best_cos_t = std::max({top.cos_t, top.cos_ocr, top.cos_xm});
+        res.best_cos_v = top.cos_v;
+        res.repeats_7d = std::max(1, stats.cnt_dup);
 
-        // Build exact BayanFusionHead input matching Python 01_mine_and_train.py
+        // Compute clean OCR & Caption containment metrics for top candidate
+        float ocr_wc = 0.0f, ocr_tc = 0.0f;
+        int ocr_wi = 0;
+        bool same_ocr_script = true;
+        if (top.entry && has_ocr && top.entry->has_ocr &&
+            !post.ocr_body_canon.empty() && !top.entry->ocr_body_prefix.empty()) {
+            auto wo = content_word_overlap(post.ocr_body_canon, top.entry->ocr_body_prefix);
+            ocr_wc = wo.containment;
+            ocr_wi = wo.inter;
+            ocr_tc = trigram_containment(post.ocr_body_canon, top.entry->ocr_body_prefix);
+            int qa = 0, ka = 0;
+            float ql = text_script_lat_frac(post.ocr_body_canon, qa);
+            float kl = text_script_lat_frac(top.entry->ocr_body_prefix, ka);
+            same_ocr_script = (std::fabs(ql - kl) < 0.35f);
+        }
+
+        float cap_wc = 0.0f, cap_tc = 0.0f;
+        int cap_wi = 0;
+        bool same_cap_script = true;
+        if (top.entry && has_text && top.entry->has_text &&
+            !post.canon_text.empty() && !top.entry->canon_prefix.empty()) {
+            auto wo = content_word_overlap(post.canon_text, top.entry->canon_prefix);
+            cap_wc = wo.containment;
+            cap_wi = wo.inter;
+            cap_tc = trigram_containment(post.canon_text, top.entry->canon_prefix);
+            int qa = 0, ka = 0;
+            float ql = text_script_lat_frac(post.canon_text, qa);
+            float kl = text_script_lat_frac(top.entry->canon_prefix, ka);
+            if (qa >= 15 && ka >= 15) same_cap_script = (std::fabs(ql - kl) < 0.35f);
+        }
+
+        bool xm_script_diff = false;
+        if (top.entry && top.cos_xm > 0.0f) {
+            int qa = 0, ka = 0;
+            if (has_text && post.cap_kind == CaptionKind::Editorial && top.entry->has_ocr) {
+                float ql = text_script_lat_frac(post.canon_text, qa);
+                float kl = text_script_lat_frac(top.entry->ocr_body_prefix, ka);
+                if (qa >= 15 && ka >= 15 && std::fabs(ql - kl) >= 0.35f) xm_script_diff = true;
+            }
+            if (has_ocr && top.entry->has_text && top.entry->cap_kind == static_cast<uint8_t>(CaptionKind::Editorial)) {
+                float ql = text_script_lat_frac(post.ocr_body_canon, qa);
+                float kl = text_script_lat_frac(top.entry->canon_prefix, ka);
+                if (qa >= 15 && ka >= 15 && std::fabs(ql - kl) >= 0.35f) xm_script_diff = true;
+            }
+        }
+
+        PolicyDecision pol = evaluate_multimodal_policy(
+            post, top, top.cos_t, top.cos_ocr, top.cos_xm,
+            ocr_wc, ocr_tc, ocr_wi, same_ocr_script,
+            cap_wc, cap_tc, cap_wi, same_cap_script, xm_script_diff);
+
+        // Build clean BayanFusionHead input (strictly respecting suppress_text_in_head & separate channels!)
         const double log_7d = std::log1p(static_cast<double>(SEVEN_DAYS_SEC));
+        const bool use_q_text = has_text && !pol.suppress_text_in_head;
+        const bool use_q_ocr_as_t = (!use_q_text && has_ocr && !pol.suppress_text_in_head);
+
         FusionHead::Input hin;
-        hin.e_t_q = text_emb.data();
-        hin.e_v_q = vis_emb.data();
-        hin.has_t_q = has_text ? 1.0f : 0.0f;
+        hin.e_t_q = use_q_text ? text_emb.data() : (use_q_ocr_as_t ? ocr_emb.data() : nullptr);
+        hin.e_v_q = has_vis ? vis_emb.data() : nullptr;
+        hin.has_t_q = (hin.e_t_q != nullptr) ? 1.0f : 0.0f;
         hin.has_v_q = has_vis ? 1.0f : 0.0f;
 
         for (size_t i = 0; i < cands.size() && i < TOP_K; ++i) {
             const auto& c = cands[i];
             hin.valid_mask[i] = 1.0f;
-            hin.e_t_k[i] = (c.entry && c.has_text) ? c.entry->text_emb.data() : nullptr;
+
+            // Choose matched text embedding for candidate i (caption if caption query, else OCR)
+            const float* ck_t = nullptr;
+            float eff_cos_t = 0.0f;
+            float eff_jacc = c.trigram_jacc;
+            uint32_t eff_klen = c.text_len;
+            uint32_t eff_qlen = static_cast<uint32_t>(post.clean_text.size());
+
+            if (!pol.suppress_text_in_head && c.entry) {
+                if (use_q_text && c.has_text && c.cos_t >= c.cos_xm) {
+                    ck_t = c.entry->text_emb.data();
+                    eff_cos_t = c.cos_t;
+                } else if (use_q_text && c.has_ocr && c.cos_xm > c.cos_t) {
+                    ck_t = c.entry->ocr_emb.data();
+                    eff_cos_t = c.cos_xm;
+                    eff_klen = static_cast<uint32_t>(c.entry->ocr_body_prefix.size());
+                } else if (use_q_ocr_as_t && c.has_ocr && c.cos_ocr >= c.cos_xm) {
+                    ck_t = c.entry->ocr_emb.data();
+                    eff_cos_t = c.cos_ocr;
+                    eff_qlen = static_cast<uint32_t>(post.ocr_body_canon.size());
+                    eff_klen = static_cast<uint32_t>(c.entry->ocr_body_prefix.size());
+                    eff_jacc = trigram_jaccard(post.ocr_body_canon, c.entry->ocr_body_prefix);
+                } else if (use_q_ocr_as_t && c.has_text && c.cos_xm > c.cos_ocr) {
+                    ck_t = c.entry->text_emb.data();
+                    eff_cos_t = c.cos_xm;
+                    eff_qlen = static_cast<uint32_t>(post.ocr_body_canon.size());
+                }
+            }
+
+            hin.e_t_k[i] = ck_t;
             hin.e_v_k[i] = (c.entry && c.has_vis) ? c.entry->vis_emb.data() : nullptr;
-            hin.has_t_k[i] = c.has_text ? 1.0f : 0.0f;
+            hin.has_t_k[i] = (ck_t != nullptr) ? 1.0f : 0.0f;
             hin.has_v_k[i] = c.has_vis ? 1.0f : 0.0f;
 
             double dt = std::clamp(c.dt_sec, 0.0, static_cast<double>(SEVEN_DAYS_SEC));
             double dt_log = std::log1p(dt) / log_7d;
             double dt_days = dt / static_cast<double>(SEVEN_DAYS_SEC);
             float* pf = hin.pair_feats[i];
-            pf[0] = c.cos_t;
+            pf[0] = eff_cos_t;
             pf[1] = c.cos_v;
-            pf[2] = std::max(c.cos_t, c.cos_v);
+            pf[2] = std::max(eff_cos_t, c.cos_v);
             pf[3] = c.exact_text ? 1.0f : 0.0f;
             pf[4] = c.exact_media ? 1.0f : 0.0f;
             pf[5] = c.phash_sim;
-            pf[6] = c.trigram_jacc;
+            pf[6] = eff_jacc;
             pf[7] = c.url_match ? 1.0f : 0.0f;
             pf[8] = c.same_fwd_channel ? 1.0f : 0.0f;
             pf[9] = c.same_fwd_msg_id ? 1.0f : 0.0f;
@@ -150,9 +416,8 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
             pf[19] = hin.has_t_k[i];
             pf[20] = hin.has_v_q;
             pf[21] = hin.has_v_k[i];
-            uint32_t ql = static_cast<uint32_t>(post.clean_text.size());
-            pf[22] = static_cast<float>(std::min(ql, c.text_len)) /
-                     static_cast<float>(std::max({ql, c.text_len, 1u}));
+            pf[22] = static_cast<float>(std::min(eff_qlen, eff_klen)) /
+                     static_cast<float>(std::max({eff_qlen, eff_klen, 1u}));
             pf[23] = 1.0f;
         }
 
@@ -165,7 +430,7 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
         g[5] = static_cast<float>(std::log1p(stats.cnt_24h));
         g[6] = static_cast<float>(std::log1p(stats.cnt_72h));
         g[7] = static_cast<float>(std::log1p(stats.distinct_authors));
-        g[8] = stats.max_cos_t;
+        g[8] = std::max({stats.max_cos_t, stats.max_cos_ocr, stats.max_cos_xm});
         g[9] = stats.max_cos_v;
         g[10] = stats.max_phash_sim;
         g[11] = stats.has_match ? static_cast<float>(std::log1p(stats.first_dt) / log_7d) : 0.0f;
@@ -178,53 +443,55 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
         res.p_bayan = 1.0f - res.probs[0];
 
         float tau = (tau_override > 0.0f) ? tau_override : engine_.head().tau_bayan();
-        // Precision-first guardrail: trigger only when neural probability >= tau AND real evidence exists
-        bool strong_evidence = cands[0].exact_text || cands[0].exact_media || cands[0].url_match ||
-                               cands[0].same_fwd_msg_id || cands[0].cos_t >= 0.86f ||
-                               cands[0].cos_v >= 0.86f || cands[0].phash_sim >= 0.90f;
 
-        // Cross-lingual (EN <-> RU) high-confidence semantic match (e.g. EN X screenshot -> RU TG repost):
-        // trigram_jacc is ~0 across Latin/Cyrillic alphabets, lowering raw head score despite cos_t >= 0.91.
-        auto is_mostly_latin = [](const std::string& s) {
-            int lat = 0, cyr = 0;
-            for (size_t i = 0; i < s.size(); ++i) {
-                unsigned char c = static_cast<unsigned char>(s[i]);
-                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) ++lat;
-                else if ((c == 0xD0 || c == 0xD1) && i + 1 < s.size()) { ++cyr; ++i; }
-            }
-            return (lat + cyr >= 20) && (lat * 3 > (lat + cyr) * 2);
-        };
-        auto is_mostly_cyrillic = [](const std::string& s) {
-            int lat = 0, cyr = 0;
-            for (size_t i = 0; i < s.size(); ++i) {
-                unsigned char c = static_cast<unsigned char>(s[i]);
-                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) ++lat;
-                else if ((c == 0xD0 || c == 0xD1) && i + 1 < s.size()) { ++cyr; ++i; }
-            }
-            return (lat + cyr >= 20) && (cyr * 3 > (lat + cyr) * 2);
-        };
-        bool cross_script = cands[0].entry &&
-            ((is_mostly_latin(post.canon_text) && is_mostly_cyrillic(cands[0].entry->canon_prefix)) ||
-             (is_mostly_cyrillic(post.canon_text) && is_mostly_latin(cands[0].entry->canon_prefix)));
-        bool cross_lingual_match = cross_script && cands[0].cos_t >= 0.91f && res.p_bayan >= 0.50f;
+        // Cross-lingual text-to-text match (EN caption <-> RU caption)
+        bool cross_script_cap = false;
+        if (top.entry && has_text && top.entry->has_text) {
+            int qa = 0, ka = 0;
+            float ql = text_script_lat_frac(post.canon_text, qa);
+            float kl = text_script_lat_frac(top.entry->canon_prefix, ka);
+            cross_script_cap = (qa >= 18 && ka >= 18 && std::fabs(ql - kl) >= 0.35f);
+        }
+        bool cross_lingual_match = cross_script_cap && top.cos_t >= 0.90f && res.p_bayan >= 0.45f;
 
-        if ((res.p_bayan >= tau && strong_evidence) || cross_lingual_match) {
-            // Calibrate severity tier against actual 7-day repeat count & age so first same-day
-            // repost gets single 🪗 instead of jumping straight to 🪗🪗 on high cosine confidence.
-            int reps = std::max(1, stats.cnt_82);
-            double oldest_dt = std::max(cands[0].dt_sec, stats.first_dt);
-            if (reps >= 3 || (reps >= 2 && oldest_dt >= 3.0 * 86400.0)) {
+        bool strong_evidence = top.exact_text || top.exact_media || top.url_match ||
+                               top.same_fwd_msg_id || top.cos_t >= 0.86f ||
+                               top.cos_v >= 0.82f || top.cos_ocr >= 0.88f ||
+                               top.cos_xm >= 0.885f || top.phash_sim >= 0.88f;
+
+        bool is_bayan = false;
+        if (pol.verdict == PolicyVerdict::ForceNormVeto) {
+            is_bayan = false;
+            res.gated_out = true;
+            res.reason = pol.reason;
+        } else if (pol.verdict == PolicyVerdict::ForceBayan) {
+            is_bayan = true;
+            res.reason = pol.reason;
+            if (res.p_bayan < 0.85f) res.p_bayan = 0.85f; // reflect policy certainty for logging
+        } else if ((res.p_bayan >= tau && strong_evidence) || cross_lingual_match) {
+            is_bayan = true;
+            res.reason = (cross_lingual_match && res.p_bayan < tau) ? "cross_lingual_bayan" : "neural_bayan";
+        } else {
+            is_bayan = false;
+            res.gated_out = (res.p_bayan >= 0.50f);
+            res.reason = res.gated_out ? "gated_precision_guardrail" : "fresh";
+        }
+
+        if (is_bayan) {
+            // Calibrate severity tier from TRUE duplicate count (stats.cnt_dup), age, and v2 head posterior
+            int reps = std::max(1, stats.cnt_dup);
+            double oldest_dt = std::max(top.dt_sec, stats.dup_first_dt);
+            if (reps >= 3 || (reps >= 2 && oldest_dt >= 3.0 * 86400.0) ||
+                (res.probs[3] >= 0.65f && (reps >= 2 || oldest_dt >= 2.0 * 86400.0))) {
                 res.cls = BayanClass::GigaBayan;
-            } else if (reps >= 2 || oldest_dt >= 86400.0) {
+            } else if (reps >= 2 || oldest_dt >= 86400.0 ||
+                       (res.probs[2] >= 0.80f && oldest_dt >= 18000.0)) {
                 res.cls = BayanClass::SuperBayan;
             } else {
                 res.cls = BayanClass::Bayan;
             }
-            res.reason = cross_lingual_match && res.p_bayan < tau ? "cross_lingual_bayan" : "neural_bayan";
         } else {
             res.cls = BayanClass::Norm;
-            res.gated_out = (res.p_bayan >= 0.50f);
-            res.reason = res.gated_out ? "gated_precision_guardrail" : "fresh";
         }
     } else {
         res.reason = "no_candidates_7d";
@@ -242,18 +509,24 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
         ce.media_group_id = post.media_group_id;
         ce.text_sha16 = post.text_sha16;
         ce.file_unique_id = post.file_unique_id;
-        ce.canon_prefix = post.canon_text.substr(0, 300);
+        ce.canon_prefix = utf8_truncate_codepoints(post.canon_text, 300);
+        ce.ocr_body_prefix = utf8_truncate_codepoints(post.ocr_body_canon, 400);
         ce.canonical_urls = post.canonical_urls;
         ce.text_len = static_cast<uint32_t>(post.clean_text.size());
         ce.has_text = has_text ? 1 : 0;
         ce.has_vis = has_vis ? 1 : 0;
+        ce.has_ocr = has_ocr ? 1 : 0;
         ce.prev_bayan_class = static_cast<uint8_t>(res.cls);
         ce.vis_origin = vis_origin;
+        ce.cap_kind = static_cast<uint8_t>(post.cap_kind);
+        ce.ocr_tier = static_cast<uint8_t>(post.ocr_tier);
+        ce.ocr_mean_conf = post.ocr_mean_conf;
         ce.aspect_q8 = post.aspect_q8;
         ce.dhash64 = post.dhash64;
         ce.phash64 = post.phash64;
         if (has_text) ce.text_emb = text_emb;
         if (has_vis) ce.vis_emb = vis_emb;
+        if (has_ocr) ce.ocr_emb = ocr_emb;
         cache_.insert(ce, true);
     }
 

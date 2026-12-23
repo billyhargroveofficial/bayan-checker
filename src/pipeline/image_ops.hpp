@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../common/types.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -19,20 +21,17 @@ struct DecodedImage {
     std::vector<uint8_t> rgb; // width * height * 3
 };
 
-// Implemented in image_ops.cpp (compiles stb_image.h once + optional user-space Tesseract OCR)
+// Implemented in image_ops.cpp (compiles stb_image.h once + zero-temp-file stdin PGM Tesseract TSV OCR)
 bool decode_image_memory(const uint8_t* data, size_t size, DecodedImage& out);
 bool decode_image_file(const std::string& path, DecodedImage& out);
-std::string extract_image_ocr_text(const uint8_t* data, size_t size, size_t max_bytes = 1200);
+OcrResult extract_image_ocr_tsv(const DecodedImage& img, size_t max_bytes = 1200);
 
 // Fast L1-Resident Row-Major Sliding Ring-Buffer Letterbox + Antialiased Separable Bilinear Resize -> 224x224 CHW
-// - 0 heap allocations inside loops, 0 column-major DTLB thrashing (5-15x faster on Cortex-A76)
-// - Exact Pillow Resampling.BILINEAR parity (cos > 0.99998 on DINOv2 output!)
 inline void preprocess_image_224_chw(const DecodedImage& img, float out_chw[3 * 224 * 224]) {
     constexpr int DST = 224;
     static constexpr float MEAN[3] = {0.485f, 0.456f, 0.406f};
     static constexpr float STD[3] = {0.229f, 0.224f, 0.225f};
 
-    // Precomputed 3 KiB LUT for uint8 -> normalized ImageNet float32
     static const struct NormLut {
         float lut[3][256];
         NormLut() {
@@ -44,7 +43,6 @@ inline void preprocess_image_224_chw(const DecodedImage& img, float out_chw[3 * 
         }
     } kNorm;
 
-    // Fill letterbox background (pixel value 0) directly into CHW
     for (int c = 0; c < 3; ++c) {
         const float bg = kNorm.lut[c][0];
         float* dst_ch = out_chw + static_cast<size_t>(c) * DST * DST;
@@ -61,7 +59,6 @@ inline void preprocess_image_224_chw(const DecodedImage& img, float out_chw[3 * 
     const int ox = (DST - nw) / 2;
     const int oy = (DST - nh) / 2;
 
-    // Precompute horizontal tent filter kernels in flat Q14 table (sum = 16384)
     struct TapSpan { int start; int len; int offset; };
     std::vector<TapSpan> x_spans(static_cast<size_t>(nw));
     std::vector<int16_t> x_weights;
@@ -100,7 +97,6 @@ inline void preprocess_image_224_chw(const DecodedImage& img, float out_chw[3 * 
         }
     }
 
-    // Precompute vertical tent filter spans & Q14 weights, find max vertical support
     std::vector<TapSpan> y_spans(static_cast<size_t>(nh));
     std::vector<int16_t> y_weights;
     y_weights.reserve(static_cast<size_t>(nh) * 16);
@@ -140,7 +136,6 @@ inline void preprocess_image_224_chw(const DecodedImage& img, float out_chw[3 * 
         }
     }
 
-    // Power-of-two L1-resident planar ring buffer: [ring_cap][3][nw_pad] in Q6 uint16 (0..16320)
     int ring_cap = 16;
     while (ring_cap < max_y_len + 2) ring_cap <<= 1;
     const int ring_mask = ring_cap - 1;
@@ -158,7 +153,7 @@ inline void preprocess_image_224_chw(const DecodedImage& img, float out_chw[3 * 
             const auto& sp = x_spans[static_cast<size_t>(x)];
             const int16_t* wp = x_weights.data() + sp.offset;
             const uint8_t* p = src_row + static_cast<size_t>(sp.start) * 3;
-            int32_t ar = 128, ag = 128, ab = 128; // round(acc >> 8) -> Q6 [0..16320]
+            int32_t ar = 128, ag = 128, ab = 128;
             int k = 0;
 #if defined(__aarch64__) || defined(_M_ARM64)
             if (sp.len >= 8) {
@@ -292,33 +287,7 @@ inline uint64_t compute_dhash64(const DecodedImage& img) {
     return bits;
 }
 
-// Fixed 64-bit 2D DCT pHash (32x32 grayscale BOX-AREA resize -> top-left 8x8 DCT, 100% recall on resize!)
-inline uint64_t compute_phash64(const DecodedImage& img) {
-    if (img.width <= 0 || img.height <= 0 || img.rgb.empty()) return 0;
-    float g[32][32];
-    const int W = img.width;
-    const int H = img.height;
-    for (int y = 0; y < 32; ++y) {
-        const int y0 = (y * H) / 32;
-        const int y1 = std::max(y0 + 1, ((y + 1) * H) / 32);
-        const int y_step = std::max(1, (y1 - y0) / 4);
-        for (int x = 0; x < 32; ++x) {
-            const int x0 = (x * W) / 32;
-            const int x1 = std::max(x0 + 1, ((x + 1) * W) / 32);
-            const int x_step = std::max(1, (x1 - x0) / 4);
-            float sum = 0.0f;
-            int cnt = 0;
-            for (int sy = y0; sy < y1; sy += y_step) {
-                const uint8_t* row = img.rgb.data() + static_cast<size_t>(sy) * W * 3;
-                for (int sx = x0; sx < x1; sx += x_step) {
-                    const uint8_t* p = row + sx * 3;
-                    sum += 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
-                    ++cnt;
-                }
-            }
-            g[y][x] = sum / static_cast<float>(std::max(1, cnt));
-        }
-    }
+inline uint64_t dct_phash_from_32x32(const float g[32][32]) {
     static const struct DctCos {
         float t[8][32];
         DctCos() {
@@ -353,6 +322,107 @@ inline uint64_t compute_phash64(const DecodedImage& img) {
         if (dct[i] > med) bits |= (1ULL << i);
     }
     return bits;
+}
+
+// Compute 64-bit 2D DCT pHash for all 8 D4 orientations from ONE 32x32 box-area downsample (~0.2 ms):
+//   0: id, 1: hflip, 2: vflip, 3: rot180, 4: transpose, 5: rot90_cw, 6: rot270_cw, 7: transverse.
+// Matches transform_image_d4(img, k, false) 1:1!
+inline void compute_phash64_d4(const DecodedImage& img, uint64_t out_d4[8]) {
+    std::memset(out_d4, 0, sizeof(uint64_t) * 8);
+    if (img.width <= 0 || img.height <= 0 || img.rgb.empty()) return;
+    float g[32][32];
+    const int W = img.width;
+    const int H = img.height;
+    for (int y = 0; y < 32; ++y) {
+        const int y0 = (y * H) / 32;
+        const int y1 = std::max(y0 + 1, ((y + 1) * H) / 32);
+        const int y_step = std::max(1, (y1 - y0) / 4);
+        for (int x = 0; x < 32; ++x) {
+            const int x0 = (x * W) / 32;
+            const int x1 = std::max(x0 + 1, ((x + 1) * W) / 32);
+            const int x_step = std::max(1, (x1 - x0) / 4);
+            float sum = 0.0f;
+            int cnt = 0;
+            for (int sy = y0; sy < y1; sy += y_step) {
+                const uint8_t* row = img.rgb.data() + static_cast<size_t>(sy) * W * 3;
+                for (int sx = x0; sx < x1; sx += x_step) {
+                    const uint8_t* p = row + sx * 3;
+                    sum += 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
+                    ++cnt;
+                }
+            }
+            g[y][x] = sum / static_cast<float>(std::max(1, cnt));
+        }
+    }
+    out_d4[0] = dct_phash_from_32x32(g);
+    float gt[32][32];
+    for (int k = 1; k < 8; ++k) {
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                int sx = x, sy = y;
+                switch (k) {
+                    case 1: sx = 31 - x; sy = y; break;
+                    case 2: sx = x; sy = 31 - y; break;
+                    case 3: sx = 31 - x; sy = 31 - y; break;
+                    case 4: sx = y; sy = x; break;
+                    case 5: sx = y; sy = 31 - x; break;
+                    case 6: sx = 31 - y; sy = x; break;
+                    case 7: sx = 31 - y; sy = 31 - x; break;
+                    default: break;
+                }
+                gt[y][x] = g[sy][sx];
+            }
+        }
+        out_d4[k] = dct_phash_from_32x32(gt);
+    }
+}
+
+inline uint64_t compute_phash64(const DecodedImage& img) {
+    uint64_t d4[8];
+    compute_phash64_d4(img, d4);
+    return d4[0];
+}
+
+// Apply D4 orientation k (0..7) and optional color inversion (255 - rgb) in RAM (< 1 ms)
+inline DecodedImage transform_image_d4(const DecodedImage& src, int d4_idx, bool invert = false) {
+    DecodedImage dst;
+    if (src.width <= 0 || src.height <= 0 || src.rgb.empty()) return dst;
+    const int W = src.width;
+    const int H = src.height;
+    const bool swap_wh = (d4_idx >= 4);
+    dst.width = swap_wh ? H : W;
+    dst.height = swap_wh ? W : H;
+    dst.rgb.resize(static_cast<size_t>(dst.width) * dst.height * 3);
+
+    for (int y = 0; y < dst.height; ++y) {
+        uint8_t* drow = dst.rgb.data() + static_cast<size_t>(y) * dst.width * 3;
+        for (int x = 0; x < dst.width; ++x) {
+            int sx = x, sy = y;
+            switch (d4_idx) {
+                case 0: sx = x; sy = y; break;
+                case 1: sx = W - 1 - x; sy = y; break;
+                case 2: sx = x; sy = H - 1 - y; break;
+                case 3: sx = W - 1 - x; sy = H - 1 - y; break;
+                case 4: sx = y; sy = x; break;
+                case 5: sx = y; sy = H - 1 - x; break;
+                case 6: sx = W - 1 - y; sy = x; break;
+                case 7: sx = W - 1 - y; sy = H - 1 - x; break;
+                default: break;
+            }
+            const uint8_t* sp = src.rgb.data() + (static_cast<size_t>(sy) * W + sx) * 3;
+            uint8_t* dp = drow + x * 3;
+            if (invert) {
+                dp[0] = static_cast<uint8_t>(255 - sp[0]);
+                dp[1] = static_cast<uint8_t>(255 - sp[1]);
+                dp[2] = static_cast<uint8_t>(255 - sp[2]);
+            } else {
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
+            }
+        }
+    }
+    return dst;
 }
 
 inline uint16_t compute_aspect_q8(int w, int h) {

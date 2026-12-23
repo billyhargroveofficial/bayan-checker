@@ -24,9 +24,9 @@ enum class BayanClass : int {
 
 inline const char* bayan_emoji(BayanClass cls) {
     switch (cls) {
-        case BayanClass::Bayan: return "\xF0\x9F\xAA\x97";                     // 🪗
-        case BayanClass::SuperBayan: return "\xF0\x9F\xAA\x97\xF0\x9F\xAA\x97"; // 🪗🪗
-        case BayanClass::GigaBayan: return "\xF0\x9F\xAA\x97\xF0\x9F\xAA\x97\xF0\x9F\xAA\x97"; // 🪗🪗🪗
+        case BayanClass::Bayan: return "\xF0\x9F\xAA\x97";                                     // 🪗
+        case BayanClass::SuperBayan: return "\xF0\x9F\xAA\x97\xF0\x9F\xAA\x97";                 // 🪗🪗
+        case BayanClass::GigaBayan: return "\xF0\x9F\xAA\x97\xF0\x9F\xAA\x97\xF0\x9F\xAA\x97";  // 🪗🪗🪗
         default: return "";
     }
 }
@@ -40,6 +40,30 @@ inline const char* bayan_label_ru(BayanClass cls) {
         default: return "?";
     }
 }
+
+enum class OcrQualityTier : uint8_t {
+    None = 0,           // Dirty / flipped / rotated / non-text photo — NEVER used
+    Usable = 1,         // Partially readable OCR — can support/rescue, CANNOT veto high cosV
+    CleanVetoGrade = 2, // Clean dense OCR — can both rescue and veto same-template diff tweets
+};
+
+enum class CaptionKind : uint8_t {
+    Empty = 0,     // < 12 bytes canonical caption and no URLs
+    Stub = 1,      // < 80 UTF-8 bytes OR < 6 words ("сука", "погода огонь", "пиздец глянь")
+    Editorial = 2, // >= 80 UTF-8 bytes AND >= 6 words (or carries external URL)
+};
+
+struct OcrResult {
+    std::string raw_clean_text;
+    std::string body_canon;
+    OcrQualityTier tier = OcrQualityTier::None;
+    float w_mean_conf = 0.0f;
+    float med_conf = 0.0f;
+    float garbage_ratio = 1.0f;
+    uint16_t total_tokens = 0;
+    uint16_t clean_words = 0;
+    uint16_t clean_alpha = 0;
+};
 
 struct LogicalPost {
     int64_t chat_id = 0;
@@ -55,14 +79,21 @@ struct LogicalPost {
     int64_t fwd_date = 0;
     std::string fwd_type; // channel, chat, user, hidden_user, external_reply
 
-    // Content
+    // User-authored text / caption channel (NEVER concatenated with OCR!)
     std::string raw_text;
     std::string clean_text;
     std::string canon_text;
     std::string text_sha16;
+    CaptionKind cap_kind = CaptionKind::Empty;
     std::vector<std::string> canonical_urls;
 
-    // Media
+    // OCR channel (extracted strictly from image via TSV confidence-gated Tesseract)
+    std::string ocr_clean_text;
+    std::string ocr_body_canon;
+    OcrQualityTier ocr_tier = OcrQualityTier::None;
+    float ocr_mean_conf = 0.0f;
+
+    // Media channel
     bool has_image = false;
     std::string file_unique_id;
     std::vector<uint8_t> image_bytes; // Raw JPEG/PNG in RAM (optional)
@@ -81,26 +112,34 @@ struct CachedEntry {
     std::string media_group_id;
     std::string text_sha16;
     std::string file_unique_id;
-    std::string canon_prefix; // up to 300 bytes for trigram Jaccard
+    std::string canon_prefix;     // user caption up to 300 UTF-8 codepoints
+    std::string ocr_body_prefix;  // clean OCR body up to 400 UTF-8 codepoints
     std::vector<std::string> canonical_urls;
     uint32_t text_len = 0;
-    uint8_t has_text = 0;
+    uint8_t has_text = 0;         // has user caption embedding
     uint8_t has_vis = 0;
+    uint8_t has_ocr = 0;          // has clean/usable OCR embedding
     uint8_t prev_bayan_class = 0;
-    uint8_t vis_origin = 0; // 0 = computed by DINOv2 / exact file_unique_id, 1 = borrowed_perceptual
+    uint8_t vis_origin = 0;       // 0 = computed / exact file_unique_id, 1 = borrowed_perceptual
+    uint8_t cap_kind = 0;         // CaptionKind
+    uint8_t ocr_tier = 0;         // OcrQualityTier
+    float ocr_mean_conf = 0.0f;
     uint16_t aspect_q8 = 0;
     uint64_t dhash64 = 0;
     uint64_t phash64 = 0;
     alignas(16) std::array<float, EMB_DIM> text_emb{};
     alignas(16) std::array<float, EMB_DIM> vis_emb{};
+    alignas(16) std::array<float, EMB_DIM> ocr_emb{};
 };
 
 struct CandidateMatch {
     int64_t msg_id = 0;
     int64_t ts = 0;
     float rank_score = 0.0f;
-    float cos_t = 0.0f;
-    float cos_v = 0.0f;
+    float cos_t = 0.0f;       // user caption vs user caption
+    float cos_v = 0.0f;       // visual vs visual
+    float cos_ocr = 0.0f;     // image OCR vs image OCR
+    float cos_xm = 0.0f;      // cross-modal (query cap <-> cand ocr OR query ocr <-> cand cap)
     float phash_sim = 0.0f;
     float trigram_jacc = 0.0f;
     bool exact_text = false;
@@ -112,6 +151,7 @@ struct CandidateMatch {
     double dt_sec = 0.0;
     uint8_t has_text = 0;
     uint8_t has_vis = 0;
+    uint8_t has_ocr = 0;
     uint32_t text_len = 0;
     const CachedEntry* entry = nullptr;
 };

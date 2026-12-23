@@ -18,6 +18,7 @@ constexpr int kCurlOptHttpHeader = 10023;
 constexpr int kCurlOptTimeout = 13;
 constexpr int kCurlOptConnectTimeout = 78;
 constexpr int kCurlOptFollowLocation = 52;
+constexpr int kCurlOptMaxRedirs = 68;
 constexpr int kCurlOptNoSignal = 99;
 constexpr int kCurlOptUserAgent = 10018;
 constexpr int kCurlInfoResponseCode = 0x200002;
@@ -159,6 +160,7 @@ HttpClient::Response HttpClient::get_bytes(const std::string& url, std::vector<u
     g_curl.easy_setopt(curl_, kCurlOptWriteFunction, write_vec_cb);
     g_curl.easy_setopt(curl_, kCurlOptWriteData, &sink);
     g_curl.easy_setopt(curl_, kCurlOptFollowLocation, 1L);
+    g_curl.easy_setopt(curl_, kCurlOptMaxRedirs, 3L);
     g_curl.easy_setopt(curl_, kCurlOptUserAgent, "Mozilla/5.0 (compatible; BayanChecker/1.0)");
     g_curl.easy_setopt(curl_, kCurlOptTimeout, static_cast<long>(timeout_sec));
     g_curl.easy_setopt(curl_, kCurlOptConnectTimeout, 10L);

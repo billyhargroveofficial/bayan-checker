@@ -8,26 +8,73 @@
 
 namespace bayan {
 
-bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::string& file_id_out) {
+static uint64_t reply_key(int64_t chat_id, int64_t msg_id) {
+    return (static_cast<uint64_t>(chat_id) * 1099511628211ULL) ^ static_cast<uint64_t>(msg_id);
+}
+
+static bool is_allowed_twitter_media_url(const std::string& u) {
+    return u.rfind("https://pbs.twimg.com/", 0) == 0 ||
+           u.rfind("https://video.twimg.com/", 0) == 0;
+}
+
+bool TelegramBotRunner::already_replied(int64_t chat_id, int64_t msg_id) const {
+    return replied_set_.count(reply_key(chat_id, msg_id)) > 0;
+}
+
+void TelegramBotRunner::mark_replied(int64_t chat_id, int64_t msg_id) {
+    uint64_t k = reply_key(chat_id, msg_id);
+    if (replied_set_.insert(k).second) {
+        replied_fifo_.push_back(k);
+        while (replied_fifo_.size() > 4096) {
+            replied_set_.erase(replied_fifo_.front());
+            replied_fifo_.pop_front();
+        }
+    }
+}
+
+bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::string& file_id_out, bool is_edit) {
     if (!msg.is_object()) return false;
     const auto& chat = msg.at("chat");
     out.chat_id = chat.at("id").as_int(0);
+    std::string chat_type = chat.at("type").as_str();
     bool is_e2e_dm = (cfg_.e2e_dm_user_id != 0 && out.chat_id == cfg_.e2e_dm_user_id);
+    // Block random private DMs from strangers when --chat-id 0 (anti-DoS)
+    if (chat_type == "private" && !is_e2e_dm) return false;
     if (cfg_.allowed_chat_id != 0 && out.chat_id != cfg_.allowed_chat_id && !is_e2e_dm) return false;
 
     out.msg_id = msg.at("message_id").as_int(0);
-    out.ts = msg.at("date").as_int(static_cast<int64_t>(std::time(nullptr)));
-    if (msg.has("from")) {
-        if (msg.at("from").at("is_bot").as_bool(false)) return false; // ignore bots
+    int64_t msg_date = msg.at("date").as_int(static_cast<int64_t>(std::time(nullptr)));
+    if (is_edit && msg.has("edit_date")) {
+        int64_t ed = msg.at("edit_date").as_int(msg_date);
+        // Ignore necro-edits of messages older than 24h; use edit_date so dt >= 0 against recent posts
+        if (ed - msg_date > 86400) return false;
+        out.ts = std::max(msg_date, ed);
+    } else {
+        out.ts = msg_date;
+    }
+
+    if (msg.has("sender_chat") && msg.at("sender_chat").is_object()) {
+        // Anonymous admin (GroupAnonymousBot) or channel post (Channel_Bot) — DO NOT drop!
+        out.from_id = msg.at("sender_chat").at("id").as_int(0);
+    } else if (msg.has("from")) {
+        if (msg.at("from").at("is_bot").as_bool(false)) return false;
         out.from_id = msg.at("from").at("id").as_int(0);
     }
     if (msg.has("media_group_id")) {
         out.media_group_id = msg.at("media_group_id").as_str();
     }
 
-    // Text or caption
+    // Text or caption + quote-reply text
     if (msg.has("text")) out.raw_text = msg.at("text").as_str();
     else if (msg.has("caption")) out.raw_text = msg.at("caption").as_str();
+
+    if (msg.has("quote") && msg.at("quote").is_object()) {
+        std::string qt = msg.at("quote").at("text").as_str();
+        if (!qt.empty()) {
+            if (!out.raw_text.empty()) out.raw_text += "\n";
+            out.raw_text += qt;
+        }
+    }
 
     // Detect ANY repost / forward from another group or channel (Bot API 7.x - 10.x)
     if (msg.has("forward_origin") && msg.at("forward_origin").is_object()) {
@@ -52,6 +99,13 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
     } else if (msg.has("external_reply") && msg.at("external_reply").is_object()) {
         const auto& er = msg.at("external_reply");
         int64_t er_chat = er.at("chat").at("id").as_int(0);
+        if (er_chat == 0 && er.has("origin") && er.at("origin").is_object()) {
+            const auto& o = er.at("origin");
+            std::string ot = o.at("type").as_str();
+            if (ot == "channel") er_chat = o.at("chat").at("id").as_int(0);
+            else if (ot == "chat") er_chat = o.at("sender_chat").at("id").as_int(0);
+            else if (ot == "user") er_chat = o.at("sender_user").at("id").as_int(0);
+        }
         if (er_chat != 0 && er_chat != out.chat_id) {
             out.is_forwarded = true;
             out.fwd_type = "external_reply";
@@ -60,7 +114,7 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
         }
     }
 
-    // Extract URLs from entities / caption_entities / link_preview_options as well as raw text
+    // Extract URLs from raw text, entities, caption_entities, and link_preview_options
     out.canonical_urls = extract_canonical_urls(out.raw_text);
     auto scan_entities = [&](const Json& ents) {
         if (!ents.is_array()) return;
@@ -80,37 +134,44 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
     std::sort(out.canonical_urls.begin(), out.canonical_urls.end());
     out.canonical_urls.erase(std::unique(out.canonical_urls.begin(), out.canonical_urls.end()), out.canonical_urls.end());
 
-    // Select optimal media size (640..1280px) so both DINOv2 and Tesseract OCR read crisp tweet text!
-    if (msg.has("photo") && msg.at("photo").is_array() && !msg.at("photo").arr.empty()) {
-        const Json* chosen = &msg.at("photo").arr.back();
-        for (const auto& ps : msg.at("photo").arr) {
-            int w = static_cast<int>(ps.at("width").as_int(0));
-            int h = static_cast<int>(ps.at("height").as_int(0));
-            int dim = std::max(w, h);
-            if (dim >= 640 && dim <= 1280) { chosen = &ps; break; }
+    // Helper: pick largest PhotoSize <= 1280px (optimal for both DINOv2 & crisp Tesseract OCR)
+    auto pick_photo_size = [](const Json& arr) -> const Json* {
+        if (!arr.is_array() || arr.arr.empty()) return nullptr;
+        const Json* best = nullptr;
+        int best_dim = 0;
+        for (const auto& ps : arr.arr) {
+            int dim = std::max(static_cast<int>(ps.at("width").as_int(0)),
+                               static_cast<int>(ps.at("height").as_int(0)));
+            if (dim <= 1280 && dim >= best_dim) { best = &ps; best_dim = dim; }
         }
+        return best ? best : &arr.arr.back();
+    };
+
+    if (msg.has("photo") && msg.at("photo").is_array() && !msg.at("photo").arr.empty()) {
+        const Json* chosen = pick_photo_size(msg.at("photo"));
         out.has_image = true;
         file_id_out = chosen->at("file_id").as_str();
         out.file_unique_id = chosen->at("file_unique_id").as_str();
     } else if (msg.has("document") && msg.at("document").is_object()) {
         const auto& doc = msg.at("document");
+        out.file_unique_id = doc.at("file_unique_id").as_str();
         std::string mime = doc.at("mime_type").as_str();
         if (mime.rfind("image/", 0) == 0) {
-            out.has_image = true;
-            out.file_unique_id = doc.at("file_unique_id").as_str();
             int64_t fsz = doc.at("file_size").as_int(0);
             if (fsz > 0 && fsz <= 2 * 1024 * 1024) {
+                out.has_image = true;
                 file_id_out = doc.at("file_id").as_str();
             } else if (doc.has("thumbnail") && doc.at("thumbnail").is_object()) {
+                out.has_image = true;
                 file_id_out = doc.at("thumbnail").at("file_id").as_str();
             }
         }
     } else if (msg.has("video") && msg.at("video").is_object()) {
         const auto& v = msg.at("video");
         out.file_unique_id = v.at("file_unique_id").as_str();
-        if (v.has("cover") && v.at("cover").is_array() && !v.at("cover").arr.empty()) {
+        if (const Json* cov = pick_photo_size(v.at("cover"))) {
             out.has_image = true;
-            file_id_out = v.at("cover").arr.front().at("file_id").as_str();
+            file_id_out = cov->at("file_id").as_str();
         } else if (v.has("thumbnail") && v.at("thumbnail").is_object()) {
             out.has_image = true;
             file_id_out = v.at("thumbnail").at("file_id").as_str();
@@ -121,6 +182,20 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
         if (a.has("thumbnail") && a.at("thumbnail").is_object()) {
             out.has_image = true;
             file_id_out = a.at("thumbnail").at("file_id").as_str();
+        }
+    } else if (msg.has("video_note") && msg.at("video_note").is_object()) {
+        const auto& vn = msg.at("video_note");
+        out.file_unique_id = vn.at("file_unique_id").as_str();
+        if (vn.has("thumbnail") && vn.at("thumbnail").is_object()) {
+            out.has_image = true;
+            file_id_out = vn.at("thumbnail").at("file_id").as_str();
+        }
+    } else if (msg.has("sticker") && msg.at("sticker").is_object()) {
+        const auto& st = msg.at("sticker");
+        out.file_unique_id = st.at("file_unique_id").as_str();
+        if (st.has("thumbnail") && st.at("thumbnail").is_object()) {
+            out.has_image = true;
+            file_id_out = st.at("thumbnail").at("file_id").as_str();
         }
     }
     return true;
@@ -142,19 +217,23 @@ bool TelegramBotRunner::download_tg_file(const std::string& file_id, std::vector
     return dr.status == 200 && !out_bytes.empty();
 }
 
-bool TelegramBotRunner::rate_limit_allow() {
+bool TelegramBotRunner::rate_limit_allow(int64_t chat_id) {
     auto now = std::chrono::steady_clock::now();
-    while (!sent_times_.empty() &&
-           std::chrono::duration_cast<std::chrono::seconds>(now - sent_times_.front()).count() >= 60) {
-        sent_times_.pop_front();
+    if (now < flood_wait_until_) return false;
+    auto& q = sent_times_by_chat_[chat_id];
+    while (!q.empty() &&
+           std::chrono::duration_cast<std::chrono::seconds>(now - q.front()).count() >= 60) {
+        q.pop_front();
     }
-    if (sent_times_.size() >= 15) return false; // safely below TG 20 msg/min group limit
-    sent_times_.push_back(now);
+    if (q.size() >= 15) return false; // safely below TG 20 msg/min per-group limit
+    q.push_back(now);
     return true;
 }
 
 void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanResult& res) {
     if (res.cls == BayanClass::Norm) return;
+    if (already_replied(post.chat_id, post.msg_id)) return;
+
     std::string text = bayan_emoji(res.cls);
     if (cfg_.show_origin_link && res.best_match_msg_id > 0 && post.chat_id < -1000000000000LL) {
         int64_t internal_id = -(post.chat_id + 1000000000000LL);
@@ -163,17 +242,19 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
 
     if (cfg_.shadow_mode) {
         std::fprintf(stdout,
-            "[SHADOW] chat=%lld msg=%lld cls=%d(%s) p_bayan=%.3f match=#%lld dt=%.0fs cosT=%.3f cosV=%.3f %.1fms -> WOULD REPLY: %s\n",
+            "[SHADOW] chat=%lld msg=%lld cls=%d(%s) p_bayan=%.3f match=#%lld dt=%.0fs cosT=%.3f cosV=%.3f reason=%s %.1fms -> WOULD REPLY: %s\n",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
             static_cast<int>(res.cls), bayan_label_ru(res.cls), res.p_bayan,
             static_cast<long long>(res.best_match_msg_id), res.best_match_dt_sec,
-            res.best_cos_t, res.best_cos_v, res.latency_total_ms, text.c_str());
+            res.best_cos_t, res.best_cos_v, res.reason.c_str(), res.latency_total_ms, text.c_str());
         std::fflush(stdout);
+        mark_replied(post.chat_id, post.msg_id);
         return;
     }
 
-    if (!rate_limit_allow()) {
-        std::fprintf(stderr, "[RateLimit] Skipping reply to msg=%lld (15/min cap)\n", static_cast<long long>(post.msg_id));
+    if (!rate_limit_allow(post.chat_id)) {
+        std::fprintf(stderr, "[RateLimit] Skipping reply to chat=%lld msg=%lld\n",
+                     static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id));
         return;
     }
 
@@ -195,33 +276,36 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
     auto r = http_.post_json(url, payload.dump(), 15);
     if (r.status == 429) {
         Json jr;
+        int retry = 5;
         if (Json::parse(r.body, jr)) {
-            int retry = static_cast<int>(jr.at("parameters").at("retry_after").as_int(5));
-            std::fprintf(stderr, "[TG 429] retry_after=%ds\n", retry);
+            retry = static_cast<int>(jr.at("parameters").at("retry_after").as_int(5));
         }
+        flood_wait_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(std::clamp(retry, 1, 120));
+        std::fprintf(stderr, "[TG 429] retry_after=%ds (backing off)\n", retry);
     } else if (r.status != 200) {
         std::fprintf(stderr, "[TG sendMessage err] status=%ld err=%s body=%s\n", r.status, r.error.c_str(), r.body.c_str());
     } else {
+        mark_replied(post.chat_id, post.msg_id);
         std::fprintf(stdout,
-            "[SENT] chat=%lld msg=%lld -> %s (p=%.3f match=#%lld dt=%.0fs %.1fms)\n",
+            "[SENT] chat=%lld msg=%lld -> %s (p=%.3f match=#%lld dt=%.0fs reason=%s %.1fms)\n",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
             text.c_str(), res.p_bayan, static_cast<long long>(res.best_match_msg_id),
-            res.best_match_dt_sec, res.latency_total_ms);
+            res.best_match_dt_sec, res.reason.c_str(), res.latency_total_ms);
         std::fflush(stdout);
     }
 }
 
 void TelegramBotRunner::enrich_x_links(LogicalPost& post, std::vector<std::vector<uint8_t>>& extra_images) {
     if (post.canonical_urls.empty()) return;
+    int enriched_cnt = 0;
     for (const auto& u : post.canonical_urls) {
-        // extract_canonical_urls() normalizes x.com & twitter.com status URLs to "x:<status_id>"
         if (u.rfind("x:", 0) != 0) continue;
         std::string status_id = u.substr(2);
         if (status_id.size() < 6) continue;
 
         std::string api_url = "https://api.fxtwitter.com/i/status/" + status_id;
         std::vector<uint8_t> raw;
-        auto r = http_.get_bytes(api_url, raw, 256 * 1024, 6);
+        auto r = http_.get_bytes(api_url, raw, 256 * 1024, 5);
         if (r.status != 200 || raw.empty()) {
             std::fprintf(stderr, "[X-Enrich] status=%ld err=%s for %s\n", r.status, r.error.c_str(), api_url.c_str());
             continue;
@@ -251,18 +335,20 @@ void TelegramBotRunner::enrich_x_links(LogicalPost& post, std::vector<std::vecto
             if (med.has("photos") && med.at("photos").is_array()) {
                 for (const auto& ph : med.at("photos").arr) {
                     std::string iu = ph.at("url").as_str();
-                    if (!iu.empty() && img_urls.size() < 4) img_urls.push_back(std::move(iu));
+                    if (!iu.empty() && is_allowed_twitter_media_url(iu) && img_urls.size() < 4) {
+                        img_urls.push_back(std::move(iu));
+                    }
                 }
             }
             if (img_urls.empty() && med.has("videos") && med.at("videos").is_array() && !med.at("videos").arr.empty()) {
                 std::string iu = med.at("videos").arr.front().at("thumbnail_url").as_str();
-                if (!iu.empty()) img_urls.push_back(std::move(iu));
+                if (!iu.empty() && is_allowed_twitter_media_url(iu)) img_urls.push_back(std::move(iu));
             }
             for (std::string img_url : img_urls) {
                 size_t orig_pos = img_url.find("name=orig");
                 if (orig_pos != std::string::npos) img_url.replace(orig_pos, 9, "name=medium");
                 std::vector<uint8_t> ib;
-                auto ir = http_.get_bytes(img_url, ib, 3 * 1024 * 1024, 8);
+                auto ir = http_.get_bytes(img_url, ib, 3 * 1024 * 1024, 6);
                 if (ir.status == 200 && !ib.empty()) {
                     if (!post.has_image) {
                         post.image_bytes = std::move(ib);
@@ -278,16 +364,14 @@ void TelegramBotRunner::enrich_x_links(LogicalPost& post, std::vector<std::vecto
         std::fprintf(stdout, "[X-Enrich] x:%s text=%zuB imgs=%d\n",
                      status_id.c_str(), tw_text.size(), fetched_imgs);
         std::fflush(stdout);
-        break; // Enrich first X link per message
+        if (++enriched_cnt >= 2) break; // Enrich up to 2 X links per message
     }
 }
 
-void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string& file_id) {
+void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string& file_id, bool is_edit) {
     bool is_e2e_dm = (cfg_.e2e_dm_user_id != 0 && post.chat_id == cfg_.e2e_dm_user_id);
-    // Standard reaction scope: forwards/reposts, any image/screenshot, or external links
     bool has_external_url = !post.canonical_urls.empty();
     if (has_external_url && post.chat_id < -1000000000000LL) {
-        // Ignore self-links quoting messages inside the same chat ("tg:<internal_id>/<msg_id>")
         std::string self_prefix = "tg:" + std::to_string(-(post.chat_id + 1000000000000LL)) + "/";
         bool any_non_self = false;
         for (const auto& u : post.canonical_urls) {
@@ -297,19 +381,16 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
     }
     bool should_react = is_e2e_dm || (!cfg_.only_forwards) || post.is_forwarded || post.has_image || has_external_url;
 
-    // For non-forwarded chatter in groups without media/links and < 50 chars, skip completely
     if (!should_react && !post.has_image && post.canonical_urls.empty() && post.raw_text.size() < 50) {
         return;
     }
 
-    // Stage-0a: Skip Telegram HTTPS file download if exact file_unique_id is already cached!
     if (post.has_image && !file_id.empty()) {
         if (post.file_unique_id.empty() || !cache_.has_vis_for_file_unique_id(post.file_unique_id)) {
             download_tg_file(file_id, post.image_bytes);
         }
     }
 
-    // Automatically fetch tweet text + ALL attached photos/benchmarks for x.com / twitter.com links
     std::vector<std::vector<uint8_t>> extra_x_images;
     if (has_external_url) {
         enrich_x_links(post, extra_x_images);
@@ -317,11 +398,12 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
 
     double grace = is_e2e_dm ? 0.0 : cfg_.same_sender_grace_sec;
     auto res = clf_.classify(post, true, cfg_.tau_override, grace);
-    // Index any additional photos (2nd..4th) from multi-image X posts into the 7d cache
+
+    // Index extra photos from multi-image X posts using unique negative sub-IDs so SQLite PK never overwrites main post!
     for (size_t idx = 0; idx < extra_x_images.size(); ++idx) {
         LogicalPost ep;
         ep.chat_id = post.chat_id;
-        ep.msg_id = post.msg_id;
+        ep.msg_id = -(post.msg_id * 10 + static_cast<int64_t>(idx) + 1);
         ep.ts = post.ts;
         ep.from_id = post.from_id;
         ep.has_image = true;
@@ -333,20 +415,88 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
     }
     cache_.prune(post.ts);
 
-    // Also catch blatant copy-pasted news snippets (>= 100 bytes without forward header)
-    // using a strict high-precision bar (p_bayan >= 0.90 && cos_t >= 0.92).
-    bool copypaste_bayan = (!should_react && post.raw_text.size() >= 100 &&
-                            res.cls != BayanClass::Norm && res.p_bayan >= 0.90f && res.best_cos_t >= 0.92f);
+    bool copypaste_bayan = (!should_react && post.raw_text.size() >= 80 &&
+                            res.cls != BayanClass::Norm && res.p_bayan >= 0.88f && res.best_cos_t >= 0.91f);
 
-    if ((should_react || copypaste_bayan) && res.cls != BayanClass::Norm) {
+    bool not_stale = is_e2e_dm || (static_cast<int64_t>(std::time(nullptr)) - post.ts <= cfg_.stale_reply_max_age_sec);
+    if ((should_react || copypaste_bayan) && res.cls != BayanClass::Norm && not_stale) {
         send_bayan_reply(post, res);
-    } else if (post.is_forwarded || post.has_image || has_external_url || is_e2e_dm) {
+    } else if (post.is_forwarded || post.has_image || has_external_url || is_e2e_dm || is_edit) {
         std::fprintf(stdout,
-            "[CHECK] chat=%lld msg=%lld fwd=%d img=%d url=%d cls=0(норм) p_bayan=%.3f cosT=%.3f cosV=%.3f reason=%s %.1fms\n",
+            "[CHECK%s] chat=%lld msg=%lld fwd=%d img=%d url=%d cls=%d(%s) p_bayan=%.3f cosT=%.3f cosV=%.3f reason=%s %.1fms\n",
+            is_edit ? ":EDIT" : "",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
             post.is_forwarded ? 1 : 0, post.has_image ? 1 : 0, has_external_url ? 1 : 0,
+            static_cast<int>(res.cls), bayan_label_ru(res.cls),
             res.p_bayan, res.best_cos_t, res.best_cos_v,
             res.reason.c_str(), res.latency_total_ms);
+        std::fflush(stdout);
+    }
+}
+
+void TelegramBotRunner::handle_album(PendingAlbum& pa) {
+    if (pa.items.empty()) return;
+    bool is_e2e_dm = (cfg_.e2e_dm_user_id != 0 && pa.post.chat_id == cfg_.e2e_dm_user_id);
+    double grace = is_e2e_dm ? 0.0 : cfg_.same_sender_grace_sec;
+
+    BayanResult best_bayan;
+    LogicalPost reply_target = pa.post;
+    bool found_bayan = false;
+
+    for (size_t i = 0; i < pa.items.size(); ++i) {
+        const auto& it = pa.items[i];
+        LogicalPost item_post = pa.post;
+        item_post.msg_id = it.msg_id; // Distinct PK per album photo in SQLite!
+        item_post.has_image = it.has_image;
+        item_post.file_unique_id = it.file_unique_id;
+        if (i > 0) {
+            item_post.raw_text.clear();
+            item_post.canonical_urls.clear();
+        }
+        if (item_post.has_image && !it.file_id.empty()) {
+            if (item_post.file_unique_id.empty() || !cache_.has_vis_for_file_unique_id(item_post.file_unique_id)) {
+                download_tg_file(it.file_id, item_post.image_bytes);
+            }
+        }
+        std::vector<std::vector<uint8_t>> extra_x;
+        if (i == 0 && !item_post.canonical_urls.empty()) {
+            enrich_x_links(item_post, extra_x);
+        }
+        auto res = clf_.classify(item_post, true, cfg_.tau_override, grace);
+        if (res.cls != BayanClass::Norm &&
+            (!found_bayan || static_cast<int>(res.cls) > static_cast<int>(best_bayan.cls))) {
+            found_bayan = true;
+            best_bayan = res;
+            reply_target = item_post;
+        }
+        for (size_t xi = 0; xi < extra_x.size(); ++xi) {
+            LogicalPost ep;
+            ep.chat_id = item_post.chat_id;
+            ep.msg_id = -(item_post.msg_id * 10 + static_cast<int64_t>(xi) + 1);
+            ep.ts = item_post.ts;
+            ep.from_id = item_post.from_id;
+            ep.has_image = true;
+            ep.image_bytes = std::move(extra_x[xi]);
+            auto er = clf_.classify(ep, true, cfg_.tau_override, grace);
+            if (er.cls != BayanClass::Norm &&
+                (!found_bayan || static_cast<int>(er.cls) > static_cast<int>(best_bayan.cls))) {
+                found_bayan = true;
+                best_bayan = er;
+                reply_target = item_post;
+            }
+        }
+    }
+    cache_.prune(pa.post.ts);
+
+    bool not_stale = is_e2e_dm || (static_cast<int64_t>(std::time(nullptr)) - reply_target.ts <= cfg_.stale_reply_max_age_sec);
+    if (found_bayan && not_stale && !already_replied(reply_target.chat_id, pa.post.msg_id)) {
+        send_bayan_reply(reply_target, best_bayan);
+        mark_replied(reply_target.chat_id, pa.post.msg_id);
+    } else {
+        std::fprintf(stdout,
+            "[CHECK:ALBUM] chat=%lld msg=%lld items=%zu cls=0(норм)\n",
+            static_cast<long long>(pa.post.chat_id), static_cast<long long>(pa.post.msg_id),
+            pa.items.size());
         std::fflush(stdout);
     }
 }
@@ -357,7 +507,7 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
         return 1;
     }
     int64_t offset = cache_.get_meta_i64("tg_update_offset", 0);
-    std::fprintf(stdout, "[Bot] Started long-polling (shadow=%s, only_forwards=%s, chat=%lld, offset=%lld)\n",
+    std::fprintf(stdout, "[Bot] Started long-polling v2 (shadow=%s, only_forwards=%s, chat=%lld, offset=%lld)\n",
                  cfg_.shadow_mode ? "ON" : "OFF",
                  cfg_.only_forwards ? "ON" : "OFF",
                  static_cast<long long>(cfg_.allowed_chat_id),
@@ -366,12 +516,12 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
 
     std::string poll_url = "https://api.telegram.org/bot" + cfg_.token + "/getUpdates";
     while (!stop_flag.load()) {
-        // Flush any albums that have settled for >= 900 ms
         auto now = std::chrono::steady_clock::now();
         for (auto it = albums_.begin(); it != albums_.end(); ) {
             auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.last_update).count();
-            if (age_ms >= 900) {
-                handle_logical_post(it->second.post, it->second.best_file_id);
+            auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.first_seen).count();
+            if (age_ms >= 900 || total_ms >= 3500) {
+                handle_album(it->second);
                 it = albums_.erase(it);
             } else {
                 ++it;
@@ -383,6 +533,7 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
         req.obj["timeout"] = Json::make_int(albums_.empty() ? 25 : 1);
         Json allowed = Json::make_arr();
         allowed.arr.push_back(Json::make_str("message"));
+        allowed.arr.push_back(Json::make_str("edited_message"));
         req.obj["allowed_updates"] = std::move(allowed);
 
         auto resp = http_.post_json(poll_url, req.dump(), 35);
@@ -397,40 +548,65 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
             continue;
         }
 
+        bool offset_dirty = false;
         for (const auto& upd : root.at("result").arr) {
+            if (stop_flag.load()) break;
             int64_t uid = upd.at("update_id").as_int(0);
             if (uid >= offset) {
                 offset = uid + 1;
-                cache_.set_meta_i64("tg_update_offset", offset);
+                offset_dirty = true;
             }
-            if (!upd.has("message")) continue;
+            bool is_edit = upd.has("edited_message") && !upd.has("message");
+            if (!upd.has("message") && !is_edit) continue;
+            const Json& jmsg = is_edit ? upd.at("edited_message") : upd.at("message");
+
             LogicalPost post;
             std::string file_id;
-            if (!parse_message(upd.at("message"), post, file_id)) continue;
+            if (!parse_message(jmsg, post, file_id, is_edit)) continue;
 
-            if (!post.media_group_id.empty()) {
+            if (!is_edit && !post.media_group_id.empty()) {
                 auto& pa = albums_[post.media_group_id];
-                if (pa.post.msg_id == 0) {
-                    pa.post = std::move(post);
-                    pa.best_file_id = std::move(file_id);
+                auto now_tp = std::chrono::steady_clock::now();
+                if (pa.items.empty()) {
+                    pa.post = post;
+                    pa.first_seen = now_tp;
                 } else {
                     pa.post.msg_id = std::min(pa.post.msg_id, post.msg_id);
                     if (pa.post.raw_text.empty() && !post.raw_text.empty()) pa.post.raw_text = post.raw_text;
+                    if (!post.canonical_urls.empty()) {
+                        pa.post.canonical_urls.insert(pa.post.canonical_urls.end(),
+                                                      post.canonical_urls.begin(), post.canonical_urls.end());
+                        std::sort(pa.post.canonical_urls.begin(), pa.post.canonical_urls.end());
+                        pa.post.canonical_urls.erase(
+                            std::unique(pa.post.canonical_urls.begin(), pa.post.canonical_urls.end()),
+                            pa.post.canonical_urls.end());
+                    }
                     if (!pa.post.is_forwarded && post.is_forwarded) {
                         pa.post.is_forwarded = true;
+                        pa.post.fwd_type = post.fwd_type;
                         pa.post.fwd_chat_id = post.fwd_chat_id;
                         pa.post.fwd_msg_id = post.fwd_msg_id;
-                    }
-                    if (pa.best_file_id.empty() && !file_id.empty()) {
-                        pa.best_file_id = file_id;
-                        pa.post.has_image = true;
-                        pa.post.file_unique_id = post.file_unique_id;
+                        pa.post.fwd_date = post.fwd_date;
                     }
                 }
-                pa.last_update = std::chrono::steady_clock::now();
+                if (static_cast<int>(pa.items.size()) < cfg_.max_album_items) {
+                    pa.items.push_back({post.msg_id, std::move(file_id), post.file_unique_id, post.has_image});
+                }
+                pa.last_update = now_tp;
+                if (albums_.size() > 64) {
+                    auto oldest = std::min_element(albums_.begin(), albums_.end(),
+                        [](const auto& a, const auto& b) { return a.second.first_seen < b.second.first_seen; });
+                    if (oldest != albums_.end()) {
+                        handle_album(oldest->second);
+                        albums_.erase(oldest);
+                    }
+                }
             } else {
-                handle_logical_post(post, file_id);
+                handle_logical_post(post, file_id, is_edit);
             }
+        }
+        if (offset_dirty) {
+            cache_.set_meta_i64("tg_update_offset", offset);
         }
     }
     return 0;
