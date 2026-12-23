@@ -41,7 +41,7 @@ private:
 
     bool parse_message(const Json& msg, LogicalPost& out, std::string& file_id_out);
     bool download_tg_file(const std::string& file_id, std::vector<uint8_t>& out_bytes);
-    void enrich_x_links(LogicalPost& post);
+    void enrich_x_links(LogicalPost& post, std::vector<std::vector<uint8_t>>& extra_images);
     void handle_logical_post(LogicalPost& post, const std::string& file_id);
     void send_bayan_reply(const LogicalPost& post, const BayanResult& res);
     bool rate_limit_allow();

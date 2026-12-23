@@ -211,28 +211,21 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
     }
 }
 
-void TelegramBotRunner::enrich_x_links(LogicalPost& post) {
+void TelegramBotRunner::enrich_x_links(LogicalPost& post, std::vector<std::vector<uint8_t>>& extra_images) {
     if (post.canonical_urls.empty()) return;
     for (const auto& u : post.canonical_urls) {
-        // Match canonical "x.com/<user>/status/<id>" or "twitter.com/<user>/status/<id>"
-        std::string rest;
-        if (u.rfind("x.com/", 0) == 0) rest = u.substr(6);
-        else if (u.rfind("twitter.com/", 0) == 0) rest = u.substr(12);
-        else continue;
+        // extract_canonical_urls() normalizes x.com & twitter.com status URLs to "x:<status_id>"
+        if (u.rfind("x:", 0) != 0) continue;
+        std::string status_id = u.substr(2);
+        if (status_id.size() < 6) continue;
 
-        size_t p1 = rest.find("/status/");
-        if (p1 == std::string::npos || p1 == 0) continue;
-        std::string user = rest.substr(0, p1);
-        std::string id_part = rest.substr(p1 + 8);
-        size_t id_end = 0;
-        while (id_end < id_part.size() && std::isdigit(static_cast<unsigned char>(id_part[id_end]))) ++id_end;
-        if (id_end < 6) continue;
-        std::string status_id = id_part.substr(0, id_end);
-
-        std::string api_url = "https://api.fxtwitter.com/" + user + "/status/" + status_id;
+        std::string api_url = "https://api.fxtwitter.com/i/status/" + status_id;
         std::vector<uint8_t> raw;
         auto r = http_.get_bytes(api_url, raw, 256 * 1024, 6);
-        if (r.status != 200 || raw.empty()) continue;
+        if (r.status != 200 || raw.empty()) {
+            std::fprintf(stderr, "[X-Enrich] status=%ld err=%s for %s\n", r.status, r.error.c_str(), api_url.c_str());
+            continue;
+        }
 
         Json root;
         std::string body(reinterpret_cast<const char*>(raw.data()), raw.size());
@@ -251,30 +244,39 @@ void TelegramBotRunner::enrich_x_links(LogicalPost& post) {
             post.raw_text += tw_text;
         }
 
-        bool fetched_img = false;
-        if (!post.has_image && tw.has("media") && tw.at("media").is_object()) {
+        int fetched_imgs = 0;
+        if (tw.has("media") && tw.at("media").is_object()) {
             const auto& med = tw.at("media");
-            std::string img_url;
-            if (med.has("photos") && med.at("photos").is_array() && !med.at("photos").arr.empty()) {
-                img_url = med.at("photos").arr.front().at("url").as_str();
-            } else if (med.has("videos") && med.at("videos").is_array() && !med.at("videos").arr.empty()) {
-                img_url = med.at("videos").arr.front().at("thumbnail_url").as_str();
+            std::vector<std::string> img_urls;
+            if (med.has("photos") && med.at("photos").is_array()) {
+                for (const auto& ph : med.at("photos").arr) {
+                    std::string iu = ph.at("url").as_str();
+                    if (!iu.empty() && img_urls.size() < 4) img_urls.push_back(std::move(iu));
+                }
             }
-            if (!img_url.empty()) {
+            if (img_urls.empty() && med.has("videos") && med.at("videos").is_array() && !med.at("videos").arr.empty()) {
+                std::string iu = med.at("videos").arr.front().at("thumbnail_url").as_str();
+                if (!iu.empty()) img_urls.push_back(std::move(iu));
+            }
+            for (std::string img_url : img_urls) {
                 size_t orig_pos = img_url.find("name=orig");
                 if (orig_pos != std::string::npos) img_url.replace(orig_pos, 9, "name=medium");
                 std::vector<uint8_t> ib;
                 auto ir = http_.get_bytes(img_url, ib, 3 * 1024 * 1024, 8);
                 if (ir.status == 200 && !ib.empty()) {
-                    post.image_bytes = std::move(ib);
-                    post.has_image = true;
-                    fetched_img = true;
+                    if (!post.has_image) {
+                        post.image_bytes = std::move(ib);
+                        post.has_image = true;
+                    } else {
+                        extra_images.push_back(std::move(ib));
+                    }
+                    ++fetched_imgs;
                 }
             }
         }
 
-        std::fprintf(stdout, "[X-Enrich] @%s/status/%s text=%zuB img=%d\n",
-                     user.c_str(), status_id.c_str(), tw_text.size(), fetched_img ? 1 : 0);
+        std::fprintf(stdout, "[X-Enrich] x:%s text=%zuB imgs=%d\n",
+                     status_id.c_str(), tw_text.size(), fetched_imgs);
         std::fflush(stdout);
         break; // Enrich first X link per message
     }
@@ -285,11 +287,11 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
     // Standard reaction scope: forwards/reposts, any image/screenshot, or external links
     bool has_external_url = !post.canonical_urls.empty();
     if (has_external_url && post.chat_id < -1000000000000LL) {
-        // Ignore self-links quoting messages inside the same chat (t.me/c/<this_chat>/...)
-        std::string self_prefix = "t.me/c/" + std::to_string(-(post.chat_id + 1000000000000LL)) + "/";
+        // Ignore self-links quoting messages inside the same chat ("tg:<internal_id>/<msg_id>")
+        std::string self_prefix = "tg:" + std::to_string(-(post.chat_id + 1000000000000LL)) + "/";
         bool any_non_self = false;
         for (const auto& u : post.canonical_urls) {
-            if (u.find(self_prefix) == std::string::npos) { any_non_self = true; break; }
+            if (u.rfind(self_prefix, 0) != 0) { any_non_self = true; break; }
         }
         has_external_url = any_non_self;
     }
@@ -307,14 +309,28 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
         }
     }
 
-    // Automatically fetch tweet text + attached photo for x.com / twitter.com links
-    // so later screenshots or Russian TG reposts of the same tweet are caught!
+    // Automatically fetch tweet text + ALL attached photos/benchmarks for x.com / twitter.com links
+    std::vector<std::vector<uint8_t>> extra_x_images;
     if (has_external_url) {
-        enrich_x_links(post);
+        enrich_x_links(post, extra_x_images);
     }
 
     double grace = is_e2e_dm ? 0.0 : cfg_.same_sender_grace_sec;
     auto res = clf_.classify(post, true, cfg_.tau_override, grace);
+    // Index any additional photos (2nd..4th) from multi-image X posts into the 7d cache
+    for (size_t idx = 0; idx < extra_x_images.size(); ++idx) {
+        LogicalPost ep;
+        ep.chat_id = post.chat_id;
+        ep.msg_id = post.msg_id;
+        ep.ts = post.ts;
+        ep.from_id = post.from_id;
+        ep.has_image = true;
+        ep.image_bytes = std::move(extra_x_images[idx]);
+        auto er = clf_.classify(ep, true, cfg_.tau_override, grace);
+        if (res.cls == BayanClass::Norm && er.cls != BayanClass::Norm) {
+            res = er;
+        }
+    }
     cache_.prune(post.ts);
 
     // Also catch blatant copy-pasted news snippets (>= 100 bytes without forward header)

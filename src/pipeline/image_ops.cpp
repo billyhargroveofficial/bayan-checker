@@ -17,6 +17,9 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace bayan {
 
@@ -186,6 +189,14 @@ std::string extract_image_ocr_text(const uint8_t* data, size_t size, size_t max_
     }
 
     if (pid == 0) {
+#if defined(__linux__)
+        // Parent main thread is pinned to cpu7; unpin OCR child to all Gold/Prime cores (cpu4..7)
+        // so Tesseract OpenMP threads run in parallel instead of fighting on 1 core!
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int c = 4; c < 8; ++c) CPU_SET(c, &set);
+        ::sched_setaffinity(0, sizeof(cpu_set_t), &set);
+#endif
         ::close(out_pipe[0]);
         ::dup2(out_pipe[1], STDOUT_FILENO);
         ::close(out_pipe[1]);
