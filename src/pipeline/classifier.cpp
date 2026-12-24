@@ -92,8 +92,9 @@ PolicyDecision evaluate_multimodal_policy(
         ? (cand.cos_v >= 0.96f || (cand.cos_v >= 0.91f && cand.phash_sim >= 0.78f))
         : (cand.cos_v >= 0.935f || (cand.cos_v >= 0.885f && cand.phash_sim >= 0.72f));
 
-    // VETO 1c: Grossly incompatible aspect ratios without strong visual/perceptual evidence
-    if (both_vis && aspect_mismatch && cand.cos_v < 0.94f && cand.phash_sim < 0.78f && !has_clean_ocr_match) {
+    // VETO 1c: Grossly incompatible aspect ratios without strong visual/perceptual/OCR/cross-modal evidence
+    if (both_vis && aspect_mismatch && cand.cos_v < 0.94f && cand.phash_sim < 0.78f &&
+        !has_clean_ocr_match && cos_xm < 0.86f) {
         return {PolicyVerdict::ForceNormVeto, "veto_aspect_ratio_mismatch", false};
     }
 
@@ -106,8 +107,8 @@ PolicyDecision evaluate_multimodal_policy(
         return {PolicyVerdict::ForceNormVeto, "veto_ocr_screenshot_diff_image", false};
     }
 
-    // VETO 1e: Extreme aspect banner strips (>= 4:1) require corroborated visual/perceptual or clean OCR match
-    if (both_vis && extreme_aspect && !strong_vis_match && !has_clean_ocr_match) {
+    // VETO 1e: Extreme aspect banner strips (>= 4:1) require corroborated visual/perceptual/OCR/cross-modal match
+    if (both_vis && extreme_aspect && !strong_vis_match && !has_clean_ocr_match && cos_xm < 0.86f) {
         return {PolicyVerdict::ForceNormVeto, "veto_extreme_aspect_letterbox", false};
     }
 
@@ -233,27 +234,53 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
                 // Independent OCR channel via zero-temp-file stdin P5 PGM + TSV word confidence
                 OcrResult ocr_res = extract_image_ocr_tsv(use_ocr_alt_img ? ocr_img : img);
 
-                // Tier-2 Anti-Mirror OCR Probe (catches triple combo mirror + VG doodle + 'Сука'!)
+                // Tier-2 Multi-Orientation Anti-Troll OCR Probe (beats rot180, h_flip, rot90/270, v_flip + heavy doodle!)
+                // Triggers ONLY when Tesseract detects dense text-like blobs (>=12 tokens) that fail to read upright.
                 if (ocr_res.tier == OcrQualityTier::None && !use_ocr_alt_img &&
-                    ocr_res.total_tokens >= 15 && ocr_res.w_mean_conf < 48.0f &&
-                    ocr_res.garbage_ratio >= 0.55f) {
-                    DecodedImage hf = transform_image_d4(img, 1, false);
-                    OcrResult hf_ocr = extract_image_ocr_tsv(hf);
-                    if (hf_ocr.tier >= OcrQualityTier::Usable) {
-                        ocr_res = std::move(hf_ocr);
-                        alignas(16) std::array<float, EMB_DIM> hf_emb{};
-                        std::vector<float> chw(3 * 224 * 224);
-                        preprocess_image_224_chw(hf, chw.data());
-                        engine_.encode_image_chw(chw.data(), hf_emb.data());
-                        CacheStore::SearchStats s_orig, s_hf;
-                        cache_.search_7d(post, nullptr, false, vis_emb.data(), true, nullptr, false,
-                                         s_orig, same_sender_grace_sec);
-                        cache_.search_7d(post, nullptr, false, hf_emb.data(), true, nullptr, false,
-                                         s_hf, same_sender_grace_sec);
-                        if (s_hf.max_cos_v > s_orig.max_cos_v) {
-                            vis_emb = hf_emb;
-                            post.dhash64 = compute_dhash64(hf);
-                            post.phash64 = compute_phash64(hf);
+                    ocr_res.total_tokens >= 12 && ocr_res.w_mean_conf < 52.0f &&
+                    ocr_res.garbage_ratio >= 0.50f) {
+                    int probe_order[6];
+                    int n_probes = 0;
+                    auto add_probe = [&](int k) {
+                        if (k <= 0 || k > 7) return;
+                        for (int i = 0; i < n_probes; ++i) {
+                            if (probe_order[i] == k) return;
+                        }
+                        if (n_probes < 6) probe_order[n_probes++] = k;
+                    };
+                    if (best_d4 != 0 && best_d4_sim >= 0.55f) add_probe(best_d4);
+                    add_probe(3); // 180° rotation (upside-down screenshot — #1 human evasion!)
+                    add_probe(1); // horizontal mirror
+                    add_probe(5); // 90° CW
+                    add_probe(6); // 90° CCW
+                    add_probe(2); // vertical flip
+
+                    auto t_probe_start = Clock::now();
+                    for (int pi = 0; pi < n_probes; ++pi) {
+                        double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_probe_start).count();
+                        if (pi > 0 && elapsed_ms > 4500.0) break; // strict latency cap
+
+                        int k = probe_order[pi];
+                        DecodedImage cand_img = transform_image_d4(img, k, false);
+                        OcrResult cand_ocr = extract_image_ocr_tsv(cand_img);
+                        if (cand_ocr.tier >= OcrQualityTier::Usable) {
+                            ocr_res = std::move(cand_ocr);
+                            alignas(16) std::array<float, EMB_DIM> alt_emb{};
+                            std::vector<float> chw(3 * 224 * 224);
+                            preprocess_image_224_chw(cand_img, chw.data());
+                            engine_.encode_image_chw(chw.data(), alt_emb.data());
+                            CacheStore::SearchStats s_orig, s_alt;
+                            cache_.search_7d(post, nullptr, false, vis_emb.data(), true, nullptr, false,
+                                             s_orig, same_sender_grace_sec);
+                            cache_.search_7d(post, nullptr, false, alt_emb.data(), true, nullptr, false,
+                                             s_alt, same_sender_grace_sec);
+                            if (s_alt.max_cos_v > s_orig.max_cos_v) {
+                                vis_emb = alt_emb;
+                                post.dhash64 = compute_dhash64(cand_img);
+                                post.phash64 = compute_phash64(cand_img);
+                                post.aspect_q8 = compute_aspect_q8(cand_img.width, cand_img.height);
+                            }
+                            break;
                         }
                     }
                 }
