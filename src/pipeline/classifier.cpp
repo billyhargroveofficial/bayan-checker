@@ -35,6 +35,12 @@ PolicyDecision evaluate_multimodal_policy(
     const bool both_vis = (q.has_image && e->has_vis);
     const auto q_ot = q.ocr_tier;
     const auto k_ot = static_cast<OcrQualityTier>(e->ocr_tier);
+    const bool q_readable_ocr =
+        (q_ot == OcrQualityTier::CleanVetoGrade) ||
+        (q_ot >= OcrQualityTier::Usable && q.ocr_mean_conf >= 78.0f && q.ocr_body_canon.size() >= 35);
+    const bool k_readable_ocr =
+        (k_ot == OcrQualityTier::CleanVetoGrade) ||
+        (k_ot >= OcrQualityTier::Usable && e->ocr_mean_conf >= 78.0f && e->ocr_body_prefix.size() >= 35);
 
     // VETO 1a: High-confidence same-template different-tweet OCR conflict (0% FPR on M27..M31!)
     if (q_ot == OcrQualityTier::CleanVetoGrade && k_ot == OcrQualityTier::CleanVetoGrade &&
@@ -47,6 +53,17 @@ PolicyDecision evaluate_multimodal_policy(
          (k_ot == OcrQualityTier::CleanVetoGrade && q_ot >= OcrQualityTier::Usable && q.ocr_mean_conf >= 75.0f)) &&
         same_ocr_script && cos_ocr < 0.85f && ocr_wc < 0.15f && ocr_tc < 0.20f) {
         return {PolicyVerdict::ForceNormVeto, "veto_ocr_borderline_vis_conflict", false};
+    }
+    // VETO 1b2: Two readable OCR screenshots (incl. short dark-mode crops / chat bubbles with conf >= 78)
+    // whose text clearly conflicts (same-script OR unrelated cross-script) and pHash is weak (< 0.72).
+    if (both_vis && q_readable_ocr && k_readable_ocr &&
+        cand.cos_v < 0.945f && cand.phash_sim < 0.72f) {
+        if (same_ocr_script && cos_ocr < 0.85f && ocr_wc < 0.15f && ocr_tc < 0.22f) {
+            return {PolicyVerdict::ForceNormVeto, "veto_ocr_diff_screenshot_text", false};
+        }
+        if (!same_ocr_script && cos_ocr < 0.82f && cand.cos_v < 0.935f) {
+            return {PolicyVerdict::ForceNormVeto, "veto_ocr_cross_script_diff_text", false};
+        }
     }
 
     // VETO 2a: Story Update on same image (BOTH posts carry long editorial user captions >= 180B that clearly conflict)
@@ -102,12 +119,17 @@ PolicyDecision evaluate_multimodal_policy(
         return {PolicyVerdict::ForceNormVeto, "veto_aspect_ratio_mismatch", false};
     }
 
-    // VETO 1d: One-sided CleanVetoGrade dense text screenshot (e.g. course progress / terminal / chat crop)
-    // vs non-OCR image with weak perceptual hash (<0.75) & DINOv2 UI-anisotropy zone (<0.935) & low cross-modal
+    // VETO 1d: One-sided readable/CleanVetoGrade text screenshot (e.g. quiz / tweet / chat crop)
+    // vs non-OCR image with weak perceptual hash & DINOv2 UI-anisotropy zone & low cross-modal
     const bool one_sided_clean_ocr =
         ((q_ot == OcrQualityTier::CleanVetoGrade && k_ot == OcrQualityTier::None) ||
          (k_ot == OcrQualityTier::CleanVetoGrade && q_ot == OcrQualityTier::None));
-    if (both_vis && one_sided_clean_ocr && cand.cos_v < 0.935f && cand.phash_sim < 0.75f &&
+    const bool one_sided_readable_ocr =
+        ((q_readable_ocr && k_ot == OcrQualityTier::None) ||
+         (k_readable_ocr && q_ot == OcrQualityTier::None));
+    if (both_vis &&
+        ((one_sided_clean_ocr && cand.cos_v < 0.935f && cand.phash_sim < 0.75f) ||
+         (one_sided_readable_ocr && cand.cos_v < 0.925f && cand.phash_sim < 0.56f)) &&
         !has_xm_verbatim_quote && cos_xm < 0.86f) {
         return {PolicyVerdict::ForceNormVeto, "veto_ocr_screenshot_diff_image", false};
     }
@@ -116,6 +138,15 @@ PolicyDecision evaluate_multimodal_policy(
     if (both_vis && extreme_aspect && !strong_vis_match && !has_clean_ocr_match &&
         !has_xm_verbatim_quote && cos_xm < 0.86f) {
         return {PolicyVerdict::ForceNormVeto, "veto_extreme_aspect_letterbox", false};
+    }
+
+    // VETO 1f: Uncorroborated borderline visual-only match (e.g. two different photos of similar objects
+    // with DINOv2 cosV < 0.885 and random-noise DCT pHash < 0.58, no OCR/caption/cross-modal match).
+    if (both_vis && !cand.exact_text &&
+        cand.cos_v < 0.885f && cand.phash_sim < 0.58f &&
+        !has_clean_ocr_match && !has_xm_verbatim_quote &&
+        cos_ocr < 0.86f && cos_xm < 0.86f && cos_cap < 0.86f) {
+        return {PolicyVerdict::ForceNormVeto, "veto_weak_vis_no_perceptual_match", false};
     }
 
     // ACCEPT 1: Visual Bayan protected from dirty OCR (Tier 0) & bait captions (Stub / one-sided Editorial)

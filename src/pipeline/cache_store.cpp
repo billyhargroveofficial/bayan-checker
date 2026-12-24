@@ -470,11 +470,23 @@ std::vector<CandidateMatch> CacheStore::search_7d(
         }
 
         float psim = 0.0f;
-        if (has_vis && e.has_vis && post.dhash64 != 0 && e.dhash64 != 0) {
-            psim = hamming_sim64(post.dhash64, e.dhash64);
-            if (post.phash64 && e.phash64) {
-                psim = std::max(psim, hamming_sim64(post.phash64, e.phash64));
-                psim = std::max(psim, hamming_sim64(~post.phash64, e.phash64)); // catches color inversion!
+        if (has_vis && e.has_vis) {
+            const bool has_dct = (post.phash64 != 0 && e.phash64 != 0);
+            float dct_sim = 0.0f;
+            if (has_dct) {
+                dct_sim = std::max(hamming_sim64(post.phash64, e.phash64),
+                                   hamming_sim64(~post.phash64, e.phash64)); // catches color inversion!
+            }
+            const float d_sim = (post.dhash64 != 0 && e.dhash64 != 0)
+                                    ? hamming_sim64(post.dhash64, e.dhash64)
+                                    : 0.0f;
+            // Flat/dark-mode UI screenshots collapse dHash to mostly 0 bits, yielding
+            // bogus dHash=8..17 collisions even when DCT pHash=34..36 (~0.45 noise).
+            // Only let dHash boost psim when DCT pHash corroborates structural similarity.
+            if (has_dct) {
+                psim = (dct_sim >= 0.65f) ? std::max(dct_sim, d_sim) : dct_sim;
+            } else {
+                psim = d_sim;
             }
         }
 
