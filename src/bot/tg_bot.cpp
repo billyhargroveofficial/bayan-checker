@@ -32,6 +32,14 @@ void TelegramBotRunner::mark_replied(int64_t chat_id, int64_t msg_id) {
     }
 }
 
+bool TelegramBotRunner::is_chat_allowed(int64_t chat_id) const {
+    if (cfg_.allowed_chat_ids.empty()) return true;
+    for (int64_t id : cfg_.allowed_chat_ids) {
+        if (id == chat_id) return true;
+    }
+    return false;
+}
+
 bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::string& file_id_out, bool is_edit) {
     if (!msg.is_object()) return false;
     const auto& chat = msg.at("chat");
@@ -40,7 +48,7 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
     bool is_e2e_dm = (cfg_.e2e_dm_user_id != 0 && out.chat_id == cfg_.e2e_dm_user_id);
     // Block random private DMs from strangers when --chat-id 0 (anti-DoS)
     if (chat_type == "private" && !is_e2e_dm) return false;
-    if (cfg_.allowed_chat_id != 0 && out.chat_id != cfg_.allowed_chat_id && !is_e2e_dm) return false;
+    if (!is_chat_allowed(out.chat_id) && !is_e2e_dm) return false;
 
     out.msg_id = msg.at("message_id").as_int(0);
     int64_t msg_date = msg.at("date").as_int(static_cast<int64_t>(std::time(nullptr)));
@@ -502,10 +510,18 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
         return 1;
     }
     int64_t offset = cache_.get_meta_i64("tg_update_offset", 0);
-    std::fprintf(stdout, "[Bot] Started long-polling v2 (shadow=%s, only_forwards=%s, chat=%lld, offset=%lld)\n",
+    std::string chats_str = "ALL";
+    if (!cfg_.allowed_chat_ids.empty()) {
+        chats_str.clear();
+        for (size_t i = 0; i < cfg_.allowed_chat_ids.size(); ++i) {
+            if (i) chats_str.push_back(',');
+            chats_str += std::to_string(cfg_.allowed_chat_ids[i]);
+        }
+    }
+    std::fprintf(stdout, "[Bot] Started long-polling v2 (shadow=%s, only_forwards=%s, chats=[%s], offset=%lld)\n",
                  cfg_.shadow_mode ? "ON" : "OFF",
                  cfg_.only_forwards ? "ON" : "OFF",
-                 static_cast<long long>(cfg_.allowed_chat_id),
+                 chats_str.c_str(),
                  static_cast<long long>(offset));
     std::fflush(stdout);
 
@@ -560,7 +576,8 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
             if (!parse_message(jmsg, post, file_id, is_edit)) continue;
 
             if (!is_edit && !post.media_group_id.empty()) {
-                auto& pa = albums_[post.media_group_id];
+                std::string album_key = std::to_string(post.chat_id) + ":" + post.media_group_id;
+                auto& pa = albums_[album_key];
                 auto now_tp = std::chrono::steady_clock::now();
                 if (pa.items.empty()) {
                     pa.post = post;

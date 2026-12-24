@@ -76,8 +76,43 @@ PolicyDecision evaluate_multimodal_policy(
         return {PolicyVerdict::ForceNormVeto, "veto_stub_caption_diff_image", false};
     }
 
+    // Aspect-ratio & letterbox padding guards:
+    // Letterboxing an ultra-wide/ultra-tall banner (>= 4:1, e.g. 10:1 single-line UI crop) into 224x224
+    // makes >75-92% of the input pure black padding, inflating DINOv2 cosV to ~0.88 on unrelated strips!
+    const bool extreme_aspect =
+        (q.aspect_q8 != 0 && (q.aspect_q8 >= 1024 || q.aspect_q8 <= 64)) ||
+        (e->aspect_q8 != 0 && (e->aspect_q8 >= 1024 || e->aspect_q8 <= 64));
+    bool aspect_mismatch = false;
+    if (q.aspect_q8 > 0 && e->aspect_q8 > 0) {
+        uint32_t hi = std::max(q.aspect_q8, e->aspect_q8);
+        uint32_t lo = std::min(q.aspect_q8, e->aspect_q8);
+        aspect_mismatch = (hi * 100 > lo * 210); // > 2.1x aspect difference (e.g. portrait UI vs landscape video)
+    }
+    const bool strong_vis_match = extreme_aspect
+        ? (cand.cos_v >= 0.96f || (cand.cos_v >= 0.91f && cand.phash_sim >= 0.78f))
+        : (cand.cos_v >= 0.935f || (cand.cos_v >= 0.885f && cand.phash_sim >= 0.72f));
+
+    // VETO 1c: Grossly incompatible aspect ratios without strong visual/perceptual evidence
+    if (both_vis && aspect_mismatch && cand.cos_v < 0.94f && cand.phash_sim < 0.78f && !has_clean_ocr_match) {
+        return {PolicyVerdict::ForceNormVeto, "veto_aspect_ratio_mismatch", false};
+    }
+
+    // VETO 1d: One-sided CleanVetoGrade dense text screenshot (e.g. course progress / terminal / chat crop)
+    // vs non-OCR image with weak perceptual hash (<0.75) & DINOv2 UI-anisotropy zone (<0.935) & low cross-modal
+    const bool one_sided_clean_ocr =
+        ((q_ot == OcrQualityTier::CleanVetoGrade && k_ot == OcrQualityTier::None) ||
+         (k_ot == OcrQualityTier::CleanVetoGrade && q_ot == OcrQualityTier::None));
+    if (both_vis && one_sided_clean_ocr && cand.cos_v < 0.935f && cand.phash_sim < 0.75f && cos_xm < 0.86f) {
+        return {PolicyVerdict::ForceNormVeto, "veto_ocr_screenshot_diff_image", false};
+    }
+
+    // VETO 1e: Extreme aspect banner strips (>= 4:1) require corroborated visual/perceptual or clean OCR match
+    if (both_vis && extreme_aspect && !strong_vis_match && !has_clean_ocr_match) {
+        return {PolicyVerdict::ForceNormVeto, "veto_extreme_aspect_letterbox", false};
+    }
+
     // ACCEPT 1: Visual Bayan protected from dirty OCR (Tier 0) & bait captions (Stub / one-sided Editorial)
-    if (both_vis && cand.cos_v >= 0.88f) {
+    if (both_vis && strong_vis_match) {
         return {PolicyVerdict::ForceBayan, "visual_bayan_protected", true};
     }
 

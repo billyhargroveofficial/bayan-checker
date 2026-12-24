@@ -6,6 +6,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct sqlite3;
@@ -89,6 +90,7 @@ public:
         double same_sender_grace_sec = 60.0) const;
 
     size_t ram_size() const;
+    size_t chat_ram_size(int64_t chat_id) const;
 
     // Bot state key/value persistence (e.g. telegram update_offset)
     int64_t get_meta_i64(const std::string& key, int64_t def = 0);
@@ -97,7 +99,8 @@ public:
 private:
     sqlite3* db_ = nullptr;
     mutable std::mutex mu_;
-    std::deque<CachedEntry> ring_;
+    // Strictly isolated 7-day ring buffers per chat_id so groups never mix or evict each other
+    std::unordered_map<int64_t, std::deque<CachedEntry>> rings_;
     int64_t last_db_prune_ts_ = 0;
 };
 

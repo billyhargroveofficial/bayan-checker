@@ -18,7 +18,7 @@ namespace bayan {
 
 struct BotConfig {
     std::string token;
-    int64_t allowed_chat_id = 0; // 0 = allow any group/supergroup (NEVER random private DMs!)
+    std::vector<int64_t> allowed_chat_ids; // empty = allow any group/supergroup (NEVER random private DMs!)
     int64_t e2e_dm_user_id = 0;  // Optional: allow private DM E2E testing (set via BAYAN_E2E_DM_USER_ID)
     bool shadow_mode = false;    // log verdicts without sending replies
     bool only_forwards = true;   // trigger replies only on reposts/forwards/images/links
@@ -51,6 +51,7 @@ private:
         std::chrono::steady_clock::time_point last_update;
     };
 
+    bool is_chat_allowed(int64_t chat_id) const;
     bool parse_message(const Json& msg, LogicalPost& out, std::string& file_id_out, bool is_edit = false);
     bool download_tg_file(const std::string& file_id, std::vector<uint8_t>& out_bytes);
     void enrich_x_links(LogicalPost& post, std::vector<std::vector<uint8_t>>& extra_images);

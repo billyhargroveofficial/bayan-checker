@@ -110,7 +110,7 @@ static std::vector<std::string> split_urls(const char* raw) {
 size_t CacheStore::warmup_from_db(int64_t now_ts) {
     if (!db_) return 0;
     std::lock_guard<std::mutex> lk(mu_);
-    ring_.clear();
+    rings_.clear();
     const char* sql =
         "SELECT chat_id, msg_id, ts, from_id, fwd_chat_id, fwd_msg_id, media_group_id, "
         "text_sha16, file_unique_id, canon_prefix, urls_joined, text_len, has_text, has_vis, "
@@ -120,6 +120,7 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
     sqlite3_bind_int64(st, 1, now_ts - SEVEN_DAYS_SEC);
+    size_t total = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
         CachedEntry e;
         e.chat_id = sqlite3_column_int64(st, 0);
@@ -159,20 +160,23 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
             e.has_ocr = 0;
         }
         e.aspect_q8 = static_cast<uint16_t>(sqlite3_column_int(st, 25));
-        ring_.push_back(std::move(e));
-        if (ring_.size() > MAX_RING_ENTRIES) ring_.pop_front();
+        auto& dq = rings_[e.chat_id];
+        dq.push_back(std::move(e));
+        if (dq.size() > MAX_RING_ENTRIES) dq.pop_front();
+        ++total;
     }
     sqlite3_finalize(st);
-    return ring_.size();
+    return total;
 }
 
 void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
     std::lock_guard<std::mutex> lk(mu_);
-    // Upsert in ring_ when edited_message updates an existing (chat_id, msg_id)
+    auto& dq = rings_[entry.chat_id];
+    // Upsert in per-chat ring when edited_message updates an existing (chat_id, msg_id)
     bool updated = false;
     if (entry.msg_id != 0) {
-        for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
-            if (it->chat_id == entry.chat_id && it->msg_id == entry.msg_id) {
+        for (auto it = dq.rbegin(); it != dq.rend(); ++it) {
+            if (it->msg_id == entry.msg_id) {
                 *it = entry;
                 updated = true;
                 break;
@@ -180,8 +184,8 @@ void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
         }
     }
     if (!updated) {
-        ring_.push_back(entry);
-        while (ring_.size() > MAX_RING_ENTRIES) ring_.pop_front();
+        dq.push_back(entry);
+        while (dq.size() > MAX_RING_ENTRIES) dq.pop_front();
     }
 
     if (persist_db && db_) {
@@ -242,8 +246,10 @@ void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
 void CacheStore::prune(int64_t now_ts) {
     std::lock_guard<std::mutex> lk(mu_);
     int64_t cutoff = now_ts - SEVEN_DAYS_SEC;
-    while (!ring_.empty() && ring_.front().ts < cutoff) {
-        ring_.pop_front();
+    for (auto& [cid, dq] : rings_) {
+        while (!dq.empty() && dq.front().ts < cutoff) {
+            dq.pop_front();
+        }
     }
     // Periodically prune >14d rows from SQLite so flash/disk usage never grows unbounded
     if (db_ && (now_ts - last_db_prune_ts_) >= 3600) {
@@ -260,9 +266,11 @@ void CacheStore::prune(int64_t now_ts) {
 bool CacheStore::has_vis_for_file_unique_id(const std::string& file_unique_id) const {
     if (file_unique_id.empty()) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
-        if (it->has_vis && it->file_unique_id == file_unique_id) {
-            return true;
+    for (const auto& [cid, dq] : rings_) {
+        for (auto it = dq.rbegin(); it != dq.rend(); ++it) {
+            if (it->has_vis && it->file_unique_id == file_unique_id) {
+                return true;
+            }
         }
     }
     return false;
@@ -281,20 +289,22 @@ bool CacheStore::lookup_vis_by_file_unique_id(
     std::array<float, EMB_DIM>& out_ocr_emb) const {
     if (file_unique_id.empty()) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
-        if (it->has_vis && it->file_unique_id == file_unique_id) {
-            float n2 = dot_f32_f32(it->vis_emb.data(), it->vis_emb.data(), EMB_DIM);
-            if (n2 > 0.25f) {
-                out_emb = it->vis_emb;
-                out_dhash = it->dhash64;
-                out_phash = it->phash64;
-                out_aspect_q8 = it->aspect_q8;
-                out_ocr_tier = static_cast<OcrQualityTier>(it->ocr_tier);
-                out_ocr_mean_conf = it->ocr_mean_conf;
-                out_ocr_body_prefix = it->ocr_body_prefix;
-                out_has_ocr = (it->has_ocr != 0);
-                if (out_has_ocr) out_ocr_emb = it->ocr_emb;
-                return true;
+    for (const auto& [cid, dq] : rings_) {
+        for (auto it = dq.rbegin(); it != dq.rend(); ++it) {
+            if (it->has_vis && it->file_unique_id == file_unique_id) {
+                float n2 = dot_f32_f32(it->vis_emb.data(), it->vis_emb.data(), EMB_DIM);
+                if (n2 > 0.25f) {
+                    out_emb = it->vis_emb;
+                    out_dhash = it->dhash64;
+                    out_phash = it->phash64;
+                    out_aspect_q8 = it->aspect_q8;
+                    out_ocr_tier = static_cast<OcrQualityTier>(it->ocr_tier);
+                    out_ocr_mean_conf = it->ocr_mean_conf;
+                    out_ocr_body_prefix = it->ocr_body_prefix;
+                    out_has_ocr = (it->has_ocr != 0);
+                    if (out_has_ocr) out_ocr_emb = it->ocr_emb;
+                    return true;
+                }
             }
         }
     }
@@ -311,11 +321,14 @@ bool CacheStore::lookup_vis_by_perceptual(
     if (dp < 8 || dp > 56 || pp < 8 || pp > 56) return false;
 
     std::lock_guard<std::mutex> lk(mu_);
+    auto rit = rings_.find(chat_id);
+    if (rit == rings_.end()) return false;
+    const auto& dq = rit->second;
+
     const CachedEntry* best = nullptr;
     int best_score = 1000;
-    for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
+    for (auto it = dq.rbegin(); it != dq.rend(); ++it) {
         const auto& e = *it;
-        if (chat_id != 0 && e.chat_id != 0 && e.chat_id != chat_id) continue;
         if (!e.has_vis || e.vis_origin != 0 || e.dhash64 == 0 || e.phash64 == 0) continue;
         if (aspect_q8 != 0 && e.aspect_q8 != 0) {
             int diff = std::abs(static_cast<int>(aspect_q8) - static_cast<int>(e.aspect_q8));
@@ -354,8 +367,11 @@ bool CacheStore::find_best_d4_match(
     if (pp0 < 8 || pp0 > 56) return false;
 
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& e : ring_) {
-        if (chat_id != 0 && e.chat_id != 0 && e.chat_id != chat_id) continue;
+    auto rit = rings_.find(chat_id);
+    if (rit == rings_.end()) return false;
+    const auto& dq = rit->second;
+
+    for (const auto& e : dq) {
         if (exclude_msg_id != 0 && e.msg_id == exclude_msg_id) continue;
         if (!media_group_id.empty() && e.media_group_id == media_group_id) continue;
         if (!e.has_vis || e.phash64 == 0) continue;
@@ -387,14 +403,16 @@ bool CacheStore::lookup_text_by_exact(
     std::array<float, EMB_DIM>& out_emb) const {
     if (text_sha16.empty() || text_len == 0) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = ring_.rbegin(); it != ring_.rend(); ++it) {
-        const auto& e = *it;
-        if (e.has_text && e.text_len == text_len && e.text_sha16 == text_sha16 &&
-            e.canon_prefix == canon_prefix) {
-            float n2 = dot_f32_f32(e.text_emb.data(), e.text_emb.data(), EMB_DIM);
-            if (n2 > 0.25f) {
-                out_emb = e.text_emb;
-                return true;
+    for (const auto& [cid, dq] : rings_) {
+        for (auto it = dq.rbegin(); it != dq.rend(); ++it) {
+            const auto& e = *it;
+            if (e.has_text && e.text_len == text_len && e.text_sha16 == text_sha16 &&
+                e.canon_prefix == canon_prefix) {
+                float n2 = dot_f32_f32(e.text_emb.data(), e.text_emb.data(), EMB_DIM);
+                if (n2 > 0.25f) {
+                    out_emb = e.text_emb;
+                    return true;
+                }
             }
         }
     }
@@ -412,11 +430,18 @@ std::vector<CandidateMatch> CacheStore::search_7d(
     out_stats = SearchStats{};
     out_stats.last_dt = static_cast<double>(SEVEN_DAYS_SEC);
 
+    auto rit = rings_.find(post.chat_id);
+    if (rit == rings_.end()) {
+        out_stats.last_dt = 0.0;
+        return {};
+    }
+    const auto& dq = rit->second;
+
     std::vector<CandidateMatch> all;
     std::unordered_set<int64_t> match_authors;
 
-    for (const auto& e : ring_) {
-        if (post.chat_id != 0 && e.chat_id != 0 && e.chat_id != post.chat_id) continue;
+    for (const auto& e : dq) {
+        if (e.chat_id != post.chat_id) continue;
         if (e.msg_id == post.msg_id && post.msg_id != 0) continue;
         if (!post.media_group_id.empty() && e.media_group_id == post.media_group_id) continue;
 
@@ -518,10 +543,22 @@ std::vector<CandidateMatch> CacheStore::search_7d(
         if (effective_sim >= 0.88f) out_stats.cnt_88++;
         if (effective_sim >= 0.94f) out_stats.cnt_94++;
 
-        // True duplicate counter immune to USER2-small 0.79 random-pair anisotropy!
-        bool is_true_dup = ex_txt || ex_med || url_m || same_fwd_id ||
-                           cos_t >= 0.895f || cos_v >= 0.87f ||
-                           cos_ocr >= 0.895f || cos_xm >= 0.88f;
+        // True duplicate counter immune to USER2-small 0.79-0.91 casual-chat anisotropy & DINOv2 UI anisotropy!
+        bool dup_text = ex_txt ||
+                        (has_text && e.has_text &&
+                         post.cap_kind == CaptionKind::Editorial &&
+                         e.cap_kind == static_cast<uint8_t>(CaptionKind::Editorial) &&
+                         cos_t >= 0.92f &&
+                         !(has_vis && e.has_vis && cos_v < 0.75f));
+        bool dup_vis = ex_med ||
+                       (has_vis && e.has_vis &&
+                        (cos_v >= 0.935f || (cos_v >= 0.89f && psim >= 0.75f)));
+        bool dup_ocr = (has_ocr && e.has_ocr &&
+                        post.ocr_tier >= OcrQualityTier::Usable &&
+                        e.ocr_tier >= static_cast<uint8_t>(OcrQualityTier::Usable) &&
+                        cos_ocr >= 0.90f);
+        bool dup_xm = (cos_xm >= 0.885f);
+        bool is_true_dup = dup_text || dup_vis || dup_ocr || dup_xm || url_m || same_fwd_id;
         if (is_true_dup) {
             out_stats.cnt_dup++;
             if (dt > out_stats.dup_first_dt) out_stats.dup_first_dt = dt;
@@ -571,7 +608,15 @@ std::vector<CandidateMatch> CacheStore::search_7d(
 
 size_t CacheStore::ram_size() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return ring_.size();
+    size_t total = 0;
+    for (const auto& [cid, dq] : rings_) total += dq.size();
+    return total;
+}
+
+size_t CacheStore::chat_ram_size(int64_t chat_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = rings_.find(chat_id);
+    return (it != rings_.end()) ? it->second.size() : 0;
 }
 
 int64_t CacheStore::get_meta_i64(const std::string& key, int64_t def) {

@@ -386,20 +386,39 @@ int main(int argc, char** argv) {
     std::string mode = "bench";
     std::string model_path = "./parilka_bayan_q8_0.byan";
     std::string db_path = "/tmp/bayan_cache.db";
-    std::string tok_json, golden_json, replay_jsonl, seed_jsonl;
+    std::string tok_json, golden_json, replay_jsonl;
+    std::vector<std::string> seed_jsonls;
     std::string bot_token = std::getenv("BAYAN_BOT_TOKEN") ? std::getenv("BAYAN_BOT_TOKEN") : "";
     std::string http_host = "127.0.0.1";
     int http_port = 18790;
     int threads = 4;
     int bench_iters = 10;
     int replay_days = 7;
-    int64_t chat_id = 0;
+    std::vector<int64_t> allowed_chat_ids;
     int64_t e2e_dm_user_id = std::getenv("BAYAN_E2E_DM_USER_ID") ? std::atoll(std::getenv("BAYAN_E2E_DM_USER_ID")) : 0;
     bool shadow = false;
     bool only_forwards = true;
     bool show_link = false;
     bool also_scalar = false;
     bool pin_gold = true;
+
+    auto add_chat_ids = [&](const std::string& raw) {
+        size_t pos = 0;
+        while (pos <= raw.size()) {
+            size_t comma = raw.find(',', pos);
+            std::string seg = (comma == std::string::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+            while (!seg.empty() && (seg.front() == ' ' || seg.front() == '\t')) seg.erase(seg.begin());
+            while (!seg.empty() && (seg.back() == ' ' || seg.back() == '\t')) seg.pop_back();
+            if (!seg.empty()) {
+                int64_t id = std::stoll(seg);
+                if (id != 0 && std::find(allowed_chat_ids.begin(), allowed_chat_ids.end(), id) == allowed_chat_ids.end()) {
+                    allowed_chat_ids.push_back(id);
+                }
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -414,10 +433,10 @@ int main(int argc, char** argv) {
         else if (a == "--tok-json") tok_json = next();
         else if (a == "--golden-json") golden_json = next();
         else if (a == "--replay-jsonl") replay_jsonl = next();
-        else if (a == "--seed-jsonl") seed_jsonl = next();
+        else if (a == "--seed-jsonl") seed_jsonls.push_back(next());
         else if (a == "--days") replay_days = std::atoi(next().c_str());
         else if (a == "--token") bot_token = next();
-        else if (a == "--chat-id") chat_id = std::stoll(next());
+        else if (a == "--chat-id" || a == "--chat-ids") add_chat_ids(next());
         else if (a == "--shadow") shadow = true;
         else if (a == "--all-posts") only_forwards = false;
         else if (a == "--show-origin-link") show_link = true;
@@ -459,9 +478,18 @@ int main(int argc, char** argv) {
 
     BayanClassifier clf(engine, cache);
 
-    // Optional one-time 7-day seed from Parilka JSONL log if DB cache is empty
-    if (loaded_7d == 0 && !seed_jsonl.empty()) {
-        std::ifstream sf(seed_jsonl);
+    // Optional one-time 7-day seed per chat from JSONL log if that chat's DB cache is empty
+    // Accepts either "<chat_id>:<path>" (per-chat) or plain "<path>" (uses first allowed_chat_id)
+    for (const auto& spec : seed_jsonls) {
+        int64_t seed_cid = allowed_chat_ids.empty() ? 0 : allowed_chat_ids.front();
+        std::string seed_path = spec;
+        size_t colon = spec.find(':');
+        if (colon != std::string::npos && colon > 0 && (spec[0] == '-' || (spec[0] >= '0' && spec[0] <= '9'))) {
+            seed_cid = std::stoll(spec.substr(0, colon));
+            seed_path = spec.substr(colon + 1);
+        }
+        if (seed_path.empty() || cache.chat_ram_size(seed_cid) > 0) continue;
+        std::ifstream sf(seed_path);
         if (sf) {
             int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
             int64_t cutoff = now_ts - SEVEN_DAYS_SEC;
@@ -483,7 +511,7 @@ int main(int argc, char** argv) {
                 if (urls.empty() && cl.size() < 55) continue;
 
                 LogicalPost p;
-                p.chat_id = chat_id;
+                p.chat_id = seed_cid;
                 p.msg_id = j.has("id") ? j.at("id").as_int(0) : j.at("msg_id").as_int(0);
                 p.ts = ts;
                 p.from_id = fid;
@@ -493,7 +521,8 @@ int main(int argc, char** argv) {
                 ++seeded;
             }
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-            std::fprintf(stdout, "[Seed] Indexed %zu posts from last 7d of %s in %.1fs\n", seeded, seed_jsonl.c_str(), sec);
+            std::fprintf(stdout, "[Seed] Indexed %zu posts for chat=%lld from last 7d of %s in %.1fs\n",
+                         seeded, static_cast<long long>(seed_cid), seed_path.c_str(), sec);
             std::fflush(stdout);
         }
     }
@@ -508,7 +537,7 @@ int main(int argc, char** argv) {
         }
         BotConfig cfg;
         cfg.token = bot_token;
-        cfg.allowed_chat_id = chat_id;
+        cfg.allowed_chat_ids = allowed_chat_ids;
         cfg.e2e_dm_user_id = e2e_dm_user_id;
         cfg.shadow_mode = shadow;
         cfg.only_forwards = only_forwards;
