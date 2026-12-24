@@ -131,8 +131,8 @@ static std::vector<uint8_t> build_ocr_pgm_buffer(const DecodedImage& img, int ma
         }
         return 255;
     };
-    const int p5 = pct(0.05), p90 = pct(0.90), p95 = pct(0.95);
-    if (p95 - p5 < 25) return {}; // blank / flat low-contrast image
+    const int p2 = pct(0.02), p90 = pct(0.90), p98 = pct(0.98);
+    if (p98 - p2 < 25) return {}; // blank / flat low-contrast image
 
     // Smart dark-mode auto-invert: ONLY globally dark UI (never mixed light+dark screenshots!)
     const double mean_luma = static_cast<double>(sum) / static_cast<double>(npix);

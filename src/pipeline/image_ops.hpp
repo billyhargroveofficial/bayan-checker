@@ -425,6 +425,199 @@ inline DecodedImage transform_image_d4(const DecodedImage& src, int d4_idx, bool
     return dst;
 }
 
+// Fast Sobel gradient-orientation histogram (mod 90 deg) to detect arbitrary tilt angles (e.g. 15/30/45 deg).
+// Returns rotation correction in [-45, +45] degrees (0.0f if image is already orthogonal or has no dominant tilt).
+inline float detect_skew_angle_deg(const DecodedImage& img) {
+    if (img.width < 64 || img.height < 64 || img.rgb.empty()) return 0.0f;
+    const int W = img.width;
+    const int H = img.height;
+    const int max_side = 256;
+    const double scale = (std::max(W, H) > max_side)
+        ? (static_cast<double>(max_side) / static_cast<double>(std::max(W, H))) : 1.0;
+    const int nw = std::max(16, static_cast<int>(std::llround(W * scale)));
+    const int nh = std::max(16, static_cast<int>(std::llround(H * scale)));
+
+    std::vector<float> g(static_cast<size_t>(nw) * nh);
+    for (int y = 0; y < nh; ++y) {
+        int sy = std::min(H - 1, static_cast<int>((y + 0.5) * H / nh));
+        const uint8_t* row = img.rgb.data() + static_cast<size_t>(sy) * W * 3;
+        for (int x = 0; x < nw; ++x) {
+            int sx = std::min(W - 1, static_cast<int>((x + 0.5) * W / nw));
+            const uint8_t* p = row + static_cast<size_t>(sx) * 3;
+            g[static_cast<size_t>(y) * nw + x] = 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
+        }
+    }
+
+    double hist[90] = {};
+    double total_w = 0.0;
+    constexpr double RAD2DEG = 180.0 / 3.14159265358979323846;
+    for (int y = 1; y < nh - 1; ++y) {
+        const float* r0 = g.data() + static_cast<size_t>(y - 1) * nw;
+        const float* r1 = g.data() + static_cast<size_t>(y) * nw;
+        const float* r2 = g.data() + static_cast<size_t>(y + 1) * nw;
+        for (int x = 1; x < nw - 1; ++x) {
+            float gx = (r0[x + 1] + 2.0f * r1[x + 1] + r2[x + 1]) -
+                       (r0[x - 1] + 2.0f * r1[x - 1] + r2[x - 1]);
+            float gy = (r2[x - 1] + 2.0f * r2[x] + r2[x + 1]) -
+                       (r0[x - 1] + 2.0f * r0[x] + r0[x + 1]);
+            float mag = std::fabs(gx) + std::fabs(gy);
+            if (mag < 60.0f) continue;
+            // Edge angle in [0, 90) degrees (both horizontal and vertical edges of a tilted frame fold onto the same bin!)
+            double deg = std::atan2(static_cast<double>(gy), static_cast<double>(gx)) * RAD2DEG;
+            deg = std::fmod(deg, 90.0);
+            if (deg < 0.0) deg += 90.0;
+            int bin = static_cast<int>(std::llround(deg)) % 90;
+            hist[bin] += static_cast<double>(mag);
+            total_w += static_cast<double>(mag);
+        }
+    }
+    if (total_w < 1000.0) return 0.0f;
+
+    // 3-tap circular smoothing
+    double sm[90];
+    for (int i = 0; i < 90; ++i) {
+        sm[i] = 0.25 * hist[(i + 89) % 90] + 0.50 * hist[i] + 0.25 * hist[(i + 1) % 90];
+    }
+
+    int best_bin = 0;
+    for (int i = 1; i < 90; ++i) {
+        if (sm[i] > sm[best_bin]) best_bin = i;
+    }
+
+    // Ignore near-orthogonal images (within 7 deg of 0/90)
+    if (best_bin < 8 || best_bin > 82) return 0.0f;
+
+    auto band_mass = [&](int center, int radius) {
+        double s = 0.0;
+        for (int d = -radius; d <= radius; ++d) s += hist[(center + d + 90) % 90];
+        return s;
+    };
+    double peak_ratio = band_mass(best_bin, 2) / total_w;
+    double card_ratio = band_mass(0, 3) / total_w;
+    if (peak_ratio < 0.095 || peak_ratio < card_ratio * 1.40) return 0.0f;
+
+    // Sub-degree parabolic refinement around best_bin
+    double y0 = sm[(best_bin + 89) % 90];
+    double y1 = sm[best_bin];
+    double y2 = sm[(best_bin + 1) % 90];
+    double denom = (y0 - 2.0 * y1 + y2);
+    double shift = (std::fabs(denom) > 1e-6) ? std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5) : 0.0;
+    double exact_deg = static_cast<double>(best_bin) + shift;
+
+    // Map to smallest deskew angle in [-45, +45]:
+    // If lines are tilted CW by exact_deg (e.g. +30), rotating CCW by -exact_deg aligns to 0 deg.
+    // If exact_deg > 45 (e.g. 60), rotating CW by +(90 - exact_deg) aligns to 90 deg.
+    return (exact_deg <= 45.0) ? static_cast<float>(-exact_deg)
+                               : static_cast<float>(90.0 - exact_deg);
+}
+
+// Bilinear arbitrary-angle rotation in RAM (expands canvas to fit without clipping rotated corners)
+inline DecodedImage rotate_image_deg(const DecodedImage& src, float angle_deg) {
+    DecodedImage dst;
+    if (src.width <= 0 || src.height <= 0 || src.rgb.empty()) return dst;
+    constexpr double DEG2RAD = 3.14159265358979323846 / 180.0;
+    const double rad = static_cast<double>(angle_deg) * DEG2RAD;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    const int W = src.width;
+    const int H = src.height;
+
+    // Estimate background fill color from image corners so deskew borders match canvas
+    uint8_t bg[3] = {0, 0, 0};
+    {
+        int sum[3] = {0, 0, 0};
+        const int coords[4][2] = {{0, 0}, {W - 1, 0}, {0, H - 1}, {W - 1, H - 1}};
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t* p = src.rgb.data() + (static_cast<size_t>(coords[i][1]) * W + coords[i][0]) * 3;
+            for (int ch = 0; ch < 3; ++ch) sum[ch] += p[ch];
+        }
+        for (int ch = 0; ch < 3; ++ch) bg[ch] = static_cast<uint8_t>(sum[ch] / 4);
+    }
+
+    int nw = std::clamp(static_cast<int>(std::ceil(std::fabs(W * c) + std::fabs(H * s))), 1, 2048);
+    int nh = std::clamp(static_cast<int>(std::ceil(std::fabs(W * s) + std::fabs(H * c))), 1, 2048);
+    dst.width = nw;
+    dst.height = nh;
+    dst.rgb.resize(static_cast<size_t>(nw) * nh * 3);
+
+    const double cx_s = (W - 1) * 0.5;
+    const double cy_s = (H - 1) * 0.5;
+    const double cx_d = (nw - 1) * 0.5;
+    const double cy_d = (nh - 1) * 0.5;
+
+    // Inverse mapping: (dx, dy) -> (sx, sy) for rotation by +angle_deg (y-down screen coords)
+    for (int y = 0; y < nh; ++y) {
+        const double dy = y - cy_d;
+        uint8_t* drow = dst.rgb.data() + static_cast<size_t>(y) * nw * 3;
+        for (int x = 0; x < nw; ++x) {
+            const double dx = x - cx_d;
+            const double sx = c * dx + s * dy + cx_s;
+            const double sy = -s * dx + c * dy + cy_s;
+            int x0 = static_cast<int>(std::floor(sx));
+            int y0 = static_cast<int>(std::floor(sy));
+            if (x0 < 0 || y0 < 0 || x0 >= W - 1 || y0 >= H - 1) {
+                drow[x * 3 + 0] = bg[0];
+                drow[x * 3 + 1] = bg[1];
+                drow[x * 3 + 2] = bg[2];
+                continue;
+            }
+            const float wx = static_cast<float>(sx - x0);
+            const float wy = static_cast<float>(sy - y0);
+            const uint8_t* p00 = src.rgb.data() + (static_cast<size_t>(y0) * W + x0) * 3;
+            const uint8_t* p10 = p00 + 3;
+            const uint8_t* p01 = p00 + static_cast<size_t>(W) * 3;
+            const uint8_t* p11 = p01 + 3;
+            for (int ch = 0; ch < 3; ++ch) {
+                float v = (p00[ch] * (1.f - wx) + p10[ch] * wx) * (1.f - wy) +
+                          (p01[ch] * (1.f - wx) + p11[ch] * wx) * wy;
+                drow[x * 3 + ch] = static_cast<uint8_t>(std::clamp(static_cast<int>(v + 0.5f), 0, 255));
+            }
+        }
+    }
+
+    // Tightly trim uniform rotation-fill margins so DINOv2 & Tesseract see full-scale content!
+    auto is_bg = [&](const uint8_t* p) {
+        return std::abs(static_cast<int>(p[0]) - bg[0]) +
+               std::abs(static_cast<int>(p[1]) - bg[1]) +
+               std::abs(static_cast<int>(p[2]) - bg[2]) <= 24;
+    };
+    int min_x = nw, max_x = -1, min_y = nh, max_y = -1;
+    for (int y = 0; y < nh; ++y) {
+        const uint8_t* row = dst.rgb.data() + static_cast<size_t>(y) * nw * 3;
+        for (int x = 0; x < nw; ++x) {
+            if (!is_bg(row + x * 3)) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (max_x > min_x + 32 && max_y > min_y + 32) {
+        // Keep a small 8px margin for clean OCR borders
+        min_x = std::max(0, min_x - 8);
+        min_y = std::max(0, min_y - 8);
+        max_x = std::min(nw - 1, max_x + 8);
+        max_y = std::min(nh - 1, max_y + 8);
+        int cw = max_x - min_x + 1;
+        int ch = max_y - min_y + 1;
+        if (cw < nw || ch < nh) {
+            DecodedImage cropped;
+            cropped.width = cw;
+            cropped.height = ch;
+            cropped.rgb.resize(static_cast<size_t>(cw) * ch * 3);
+            for (int y = 0; y < ch; ++y) {
+                std::memcpy(
+                    cropped.rgb.data() + static_cast<size_t>(y) * cw * 3,
+                    dst.rgb.data() + (static_cast<size_t>(min_y + y) * nw + min_x) * 3,
+                    static_cast<size_t>(cw) * 3);
+            }
+            return cropped;
+        }
+    }
+    return dst;
+}
+
 inline uint16_t compute_aspect_q8(int w, int h) {
     if (w <= 0 || h <= 0) return 0;
     int v = static_cast<int>(std::llround((static_cast<double>(w) / h) * 256.0));
