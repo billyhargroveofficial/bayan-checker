@@ -54,14 +54,25 @@ PolicyDecision evaluate_multimodal_policy(
         same_ocr_script && cos_ocr < 0.85f && ocr_wc < 0.15f && ocr_tc < 0.20f) {
         return {PolicyVerdict::ForceNormVeto, "veto_ocr_borderline_vis_conflict", false};
     }
-    // VETO 1b2: Two readable OCR screenshots (incl. short dark-mode crops / chat bubbles with conf >= 78)
-    // whose text clearly conflicts (same-script OR unrelated cross-script) and pHash is weak (< 0.72).
+    // VETO 1b2: Two readable OCR screenshots (incl. short dark-mode crops / chat bubbles with conf >= 78,
+    // or CleanVetoGrade vs Usable when pHash is noise < 0.62) whose text clearly conflicts.
     if (both_vis && q_readable_ocr && k_readable_ocr &&
         cand.cos_v < 0.945f && cand.phash_sim < 0.72f) {
         if (same_ocr_script && cos_ocr < 0.85f && ocr_wc < 0.15f && ocr_tc < 0.22f) {
             return {PolicyVerdict::ForceNormVeto, "veto_ocr_diff_screenshot_text", false};
         }
         if (!same_ocr_script && cos_ocr < 0.82f && cand.cos_v < 0.935f) {
+            return {PolicyVerdict::ForceNormVeto, "veto_ocr_cross_script_diff_text", false};
+        }
+    }
+    if (both_vis &&
+        ((q_ot == OcrQualityTier::CleanVetoGrade && k_ot >= OcrQualityTier::Usable) ||
+         (k_ot == OcrQualityTier::CleanVetoGrade && q_ot >= OcrQualityTier::Usable)) &&
+        cand.phash_sim < 0.62f) {
+        if (same_ocr_script && cos_ocr < 0.83f && ocr_wc < 0.12f && ocr_tc < 0.18f) {
+            return {PolicyVerdict::ForceNormVeto, "veto_ocr_diff_screenshot_text", false};
+        }
+        if (!same_ocr_script && cos_ocr < 0.80f) {
             return {PolicyVerdict::ForceNormVeto, "veto_ocr_cross_script_diff_text", false};
         }
     }
@@ -98,11 +109,11 @@ PolicyDecision evaluate_multimodal_policy(
     }
 
     // Aspect-ratio & letterbox padding guards:
-    // Letterboxing an ultra-wide/ultra-tall banner (>= 4:1, e.g. 10:1 single-line UI crop) into 224x224
-    // makes >75-92% of the input pure black padding, inflating DINOv2 cosV to ~0.88 on unrelated strips!
+    // Letterboxing a wide/tall banner (>= 3:1, e.g. 3.3:1 dark UI strip) into 224x224
+    // makes >=67% of the input pure black padding, inflating DINOv2 cosV to ~0.95 on unrelated strips!
     const bool extreme_aspect =
-        (q.aspect_q8 != 0 && (q.aspect_q8 >= 1024 || q.aspect_q8 <= 64)) ||
-        (e->aspect_q8 != 0 && (e->aspect_q8 >= 1024 || e->aspect_q8 <= 64));
+        (q.aspect_q8 != 0 && (q.aspect_q8 >= 768 || q.aspect_q8 <= 85)) ||
+        (e->aspect_q8 != 0 && (e->aspect_q8 >= 768 || e->aspect_q8 <= 85));
     bool aspect_mismatch = false;
     if (q.aspect_q8 > 0 && e->aspect_q8 > 0) {
         uint32_t hi = std::max(q.aspect_q8, e->aspect_q8);
@@ -110,8 +121,10 @@ PolicyDecision evaluate_multimodal_policy(
         aspect_mismatch = (hi * 100 > lo * 210); // > 2.1x aspect difference (e.g. portrait UI vs landscape video)
     }
     const bool strong_vis_match = extreme_aspect
-        ? (cand.cos_v >= 0.96f || (cand.cos_v >= 0.91f && cand.phash_sim >= 0.78f))
-        : (cand.cos_v >= 0.935f || (cand.cos_v >= 0.885f && cand.phash_sim >= 0.72f));
+        ? ((cand.cos_v >= 0.965f && cand.phash_sim >= 0.66f) || (cand.cos_v >= 0.91f && cand.phash_sim >= 0.78f))
+        : ((cand.cos_v >= 0.965f && cand.phash_sim >= 0.60f) ||
+           (cand.cos_v >= 0.935f && cand.phash_sim >= 0.65f) ||
+           (cand.cos_v >= 0.885f && cand.phash_sim >= 0.72f));
 
     // VETO 1c: Grossly incompatible aspect ratios without strong visual/perceptual/OCR/cross-modal evidence
     if (both_vis && aspect_mismatch && cand.cos_v < 0.94f && cand.phash_sim < 0.78f &&
@@ -147,6 +160,21 @@ PolicyDecision evaluate_multimodal_policy(
         !has_clean_ocr_match && !has_xm_verbatim_quote &&
         cos_ocr < 0.86f && cos_xm < 0.86f && cos_cap < 0.86f) {
         return {PolicyVerdict::ForceNormVeto, "veto_weak_vis_no_perceptual_match", false};
+    }
+
+    // VETO 1g: Disjoint platform post IDs on the same source platform (e.g. two different Instagram
+    // posts/reels `ig:A` vs `ig:B`, or two different YouTube videos `yt:A` vs `yt:B`) without strong visual match.
+    if (!cand.url_match && !cand.exact_media && !cand.exact_text &&
+        !q.canonical_urls.empty() && !e->canonical_urls.empty() &&
+        (!both_vis || !strong_vis_match)) {
+        for (const char* pref : {"ig:", "yt:"}) {
+            bool q_has = false, k_has = false;
+            for (const auto& u : q.canonical_urls) if (u.rfind(pref, 0) == 0) { q_has = true; break; }
+            for (const auto& u : e->canonical_urls) if (u.rfind(pref, 0) == 0) { k_has = true; break; }
+            if (q_has && k_has) {
+                return {PolicyVerdict::ForceNormVeto, "veto_different_platform_post_id", false};
+            }
+        }
     }
 
     // ACCEPT 1: Visual Bayan protected from dirty OCR (Tier 0) & bait captions (Stub / one-sided Editorial)

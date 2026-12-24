@@ -653,6 +653,21 @@ inline std::vector<std::string> extract_canonical_urls(const std::string& raw) {
     static const std::regex tg_re(
         R"((?:^|://(?:[a-z0-9-]+\.)?)(?:t\.me|telegram\.me|telegram\.dog)/(?:c/|s/)?([A-Za-z0-9_]+)/(\d+))",
         std::regex::icase);
+    static const std::regex tg_any_re(
+        R"((?:^|://(?:[a-z0-9-]+\.)?)(?:t\.me|telegram\.me|telegram\.dog)(?:/|$))",
+        std::regex::icase);
+    static const std::regex x_any_re(
+        R"((?:^|://(?:[a-z0-9-]+\.)?)(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|xcancel\.com|twittpr\.com|nitter\.[a-z0-9.-]+)(?:/|$))",
+        std::regex::icase);
+    static const std::regex ig_post_re(
+        R"((?:^|://(?:[a-z0-9-]+\.)?)instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,}))",
+        std::regex::icase);
+    static const std::regex ig_any_re(
+        R"((?:^|://(?:[a-z0-9-]+\.)?)instagram\.com(?:/|$))",
+        std::regex::icase);
+    static const std::regex yt_chan_re(
+        R"((?:^|://(?:[a-z0-9-]+\.)?)(?:youtube\.com|youtube-nocookie\.com)/(?:@|channel/|c/|user/))",
+        std::regex::icase);
 
     std::string cleaned = strip_invisible_utf8(raw);
 
@@ -675,13 +690,31 @@ inline std::vector<std::string> extract_canonical_urls(const std::string& raw) {
             urls.push_back("yt:" + m[1].str());
             continue;
         }
+        if (std::regex_search(u, m, yt_chan_re)) {
+            continue; // skip channel profile/subscribe links
+        }
         if (std::regex_search(u, m, x_re)) {
             urls.push_back("x:" + m[1].str());
             continue;
         }
+        if (std::regex_search(u, m, x_any_re)) {
+            continue; // skip bare X/Twitter profile/home links without status ID
+        }
         if (std::regex_search(u, m, tg_re)) {
             urls.push_back("tg:" + utf8_lower_ru(m[1].str()) + "/" + m[2].str());
             continue;
+        }
+        if (std::regex_search(u, m, tg_any_re)) {
+            // Skip channel subscribe/invite/bot links (t.me/+hash, t.me/joinchat/..., t.me/channelname)
+            // which appear in footers of unrelated posts from the same Telegram channel!
+            continue;
+        }
+        if (std::regex_search(u, m, ig_post_re)) {
+            urls.push_back("ig:" + utf8_lower_ru(m[1].str()));
+            continue;
+        }
+        if (std::regex_search(u, m, ig_any_re)) {
+            continue; // skip bare Instagram profile links
         }
 
         size_t hash_pos = u.find('#');
