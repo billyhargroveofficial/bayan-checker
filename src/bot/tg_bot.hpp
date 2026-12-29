@@ -26,7 +26,7 @@ struct BotConfig {
     bool send_proof_reply = true; // send follow-up "Proof" replying to the matched original message
     std::array<std::string, 3> tier_sticker_ids{}; // [0]=Bayan, [1]=SuperBayan, [2]=GigaBayan
     float tau_override = -1.0f;
-    double same_sender_grace_sec = 20.0;
+    double same_sender_grace_sec = 2.0;
     int max_album_items = 10;
     int64_t stale_reply_max_age_sec = 600;
 };

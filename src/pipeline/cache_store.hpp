@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -26,6 +27,10 @@ public:
 
     // Load last 7 days from SQLite into RAM ring buffer
     size_t warmup_from_db(int64_t now_ts);
+
+    // One-time startup backfill for legacy pre-v3 DB rows (p_is_news == 0.65 default)
+    size_t rescore_legacy_news_gate(
+        const std::function<void(const CachedEntry&, float& out_p_news, uint8_t& out_aux)>& scorer);
 
     // Insert or update a post in both RAM ring buffer and SQLite WAL
     void insert(const CachedEntry& entry, bool persist_db = true);

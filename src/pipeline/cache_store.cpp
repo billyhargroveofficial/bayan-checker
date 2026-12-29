@@ -5,6 +5,7 @@
 #include "../../third_party/sqlite3.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <unordered_set>
 
@@ -179,6 +180,45 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
     }
     sqlite3_finalize(st);
     return total;
+}
+
+size_t CacheStore::rescore_legacy_news_gate(
+    const std::function<void(const CachedEntry&, float& out_p_news, uint8_t& out_aux)>& scorer)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::tuple<int64_t, int64_t, float, uint8_t>> updates;
+    for (auto& [cid, dq] : rings_) {
+        for (auto& e : dq) {
+            if (std::fabs(e.p_is_news - 0.65f) < 1e-4f) {
+                float pn = e.p_is_news;
+                uint8_t aux = e.news_aux_cls;
+                scorer(e, pn, aux);
+                e.p_is_news = pn;
+                e.news_aux_cls = aux;
+                updates.emplace_back(e.chat_id, e.msg_id, pn, aux);
+            }
+        }
+    }
+    if (!updates.empty() && db_) {
+        sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(
+                db_,
+                "UPDATE posts SET p_is_news=?, news_aux_cls=? WHERE chat_id=? AND msg_id=?",
+                -1, &st, nullptr) == SQLITE_OK) {
+            for (const auto& [cid, mid, pn, aux] : updates) {
+                sqlite3_reset(st);
+                sqlite3_bind_double(st, 1, static_cast<double>(pn));
+                sqlite3_bind_int(st, 2, static_cast<int>(aux));
+                sqlite3_bind_int64(st, 3, cid);
+                sqlite3_bind_int64(st, 4, mid);
+                sqlite3_step(st);
+            }
+            sqlite3_finalize(st);
+        }
+        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    }
+    return updates.size();
 }
 
 void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
@@ -457,6 +497,8 @@ std::vector<CandidateMatch> CacheStore::search_7d(
 
     std::vector<CandidateMatch> all;
     std::unordered_set<int64_t> match_authors;
+    std::unordered_set<std::string> dup_media_groups;
+    std::unordered_set<int64_t> dup_parent_msgs;
 
     for (const auto& e : dq) {
         if (e.chat_id != post.chat_id) continue;
@@ -493,8 +535,11 @@ std::vector<CandidateMatch> CacheStore::search_7d(
             const bool has_dct = (post.phash64 != 0 && e.phash64 != 0);
             float dct_sim = 0.0f;
             if (has_dct) {
-                dct_sim = std::max(hamming_sim64(post.phash64, e.phash64),
-                                   hamming_sim64(~post.phash64, e.phash64)); // catches color inversion!
+                float sim_raw = hamming_sim64(post.phash64, e.phash64);
+                float sim_inv = hamming_sim64(~post.phash64, e.phash64);
+                // Only treat inverted pHash as color-inversion when strongly close (>= 0.78, <=14/64 bits, p<1e-6);
+                // otherwise dark-vs-light polarity noise (e.g. 0.375 -> 0.625) defeats VETO 1f!
+                dct_sim = (sim_inv >= 0.78f && sim_inv > sim_raw) ? sim_inv : sim_raw;
             }
             const float d_sim = (post.dhash64 != 0 && e.dhash64 != 0)
                                     ? hamming_sim64(post.dhash64, e.dhash64)
@@ -585,7 +630,7 @@ std::vector<CandidateMatch> CacheStore::search_7d(
                          !(has_vis && e.has_vis && cos_v < 0.75f));
         bool dup_vis = ex_med ||
                        (has_vis && e.has_vis &&
-                        (cos_v >= 0.935f || (cos_v >= 0.89f && psim >= 0.75f)));
+                        (cos_v >= 0.965f || (cos_v >= 0.90f && psim >= 0.75f)));
         bool dup_ocr = (has_ocr && e.has_ocr &&
                         post.ocr_tier >= OcrQualityTier::Usable &&
                         e.ocr_tier >= static_cast<uint8_t>(OcrQualityTier::Usable) &&
@@ -593,7 +638,18 @@ std::vector<CandidateMatch> CacheStore::search_7d(
         bool dup_xm = (cos_xm >= 0.885f);
         bool is_true_dup = dup_text || dup_vis || dup_ocr || dup_xm || url_m || same_fwd_id;
         if (is_true_dup) {
-            out_stats.cnt_dup++;
+            bool already_counted = false;
+            if (!e.media_group_id.empty()) {
+                already_counted = !dup_media_groups.insert(e.media_group_id).second;
+            } else {
+                int64_t parent_id = (e.msg_id < 0) ? ((-e.msg_id - 1) / 10) : e.msg_id;
+                if (parent_id > 0) {
+                    already_counted = !dup_parent_msgs.insert(parent_id).second;
+                }
+            }
+            if (!already_counted) {
+                out_stats.cnt_dup++;
+            }
             if (dt > out_stats.dup_first_dt) out_stats.dup_first_dt = dt;
         }
 
@@ -627,7 +683,10 @@ std::vector<CandidateMatch> CacheStore::search_7d(
     if (!out_stats.has_match) out_stats.last_dt = 0.0;
 
     std::sort(all.begin(), all.end(), [](const CandidateMatch& a, const CandidateMatch& b) {
-        return a.rank_score > b.rank_score;
+        if (std::fabs(a.rank_score - b.rank_score) > 1e-4f) {
+            return a.rank_score > b.rank_score;
+        }
+        return a.ts < b.ts; // Tie-break equal scores to the earliest original post for Proof!
     });
     if (all.size() > TOP_K) all.resize(TOP_K);
 

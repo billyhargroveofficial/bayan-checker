@@ -527,6 +527,47 @@ int main(int argc, char** argv) {
     size_t loaded_7d = cache.warmup_from_db(static_cast<int64_t>(std::time(nullptr)));
     std::fprintf(stdout, "[Cache] Warmed up %zu posts from last 7 days (%s)\n", loaded_7d, db_path.c_str());
 
+    if (engine.has_news_gate() && loaded_7d > 0) {
+        auto tr0 = std::chrono::steady_clock::now();
+        size_t rescored = cache.rescore_legacy_news_gate(
+            [&](const CachedEntry& e, float& out_p_news, uint8_t& out_aux) {
+                LogicalPost p;
+                p.raw_text = e.canon_prefix;
+                p.clean_text = e.canon_prefix;
+                p.canon_text = e.canon_prefix;
+                p.ocr_body_canon = e.ocr_body_prefix;
+                p.ocr_tier = static_cast<OcrQualityTier>(e.ocr_tier);
+                p.ocr_mean_conf = e.ocr_mean_conf;
+                p.canonical_urls = e.canonical_urls;
+                p.cap_kind = static_cast<CaptionKind>(e.cap_kind);
+                p.has_image = (e.has_vis != 0);
+                p.media_kind = (e.media_kind != 0)
+                    ? static_cast<MediaKind>(e.media_kind)
+                    : (e.has_vis ? MediaKind::Photo : MediaKind::None);
+                p.is_forwarded = (e.is_forwarded != 0 || e.fwd_chat_id != 0);
+                p.fwd_chat_id = e.fwd_chat_id;
+                p.is_reply_in_chat = (e.is_reply != 0);
+                p.aspect_q8 = e.aspect_q8;
+
+                NewsGateHead::Input nin;
+                nin.e_t = e.has_text ? e.text_emb.data() : nullptr;
+                nin.e_ocr = e.has_ocr ? e.ocr_emb.data() : nullptr;
+                nin.e_v = e.has_vis ? e.vis_emb.data() : nullptr;
+                nin.has_t = e.has_text ? 1.0f : 0.0f;
+                nin.has_ocr = e.has_ocr ? 1.0f : 0.0f;
+                nin.has_v = e.has_vis ? 1.0f : 0.0f;
+                extract_news_meta_features(p, e.has_text != 0, e.has_vis != 0, e.has_ocr != 0, nin.meta);
+                NewsGateHead::Output nout;
+                engine.predict_news(nin, nout);
+                out_p_news = nout.p_news;
+                out_aux = static_cast<uint8_t>(nout.aux_cls);
+            });
+        if (rescored > 0) {
+            double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+            std::fprintf(stdout, "[Cache] Backfilled v3 NewsGate on %zu legacy rows in %.1f ms\n", rescored, rms);
+        }
+    }
+
     BayanClassifier clf(engine, cache);
 
     // Optional one-time 7-day seed per chat from JSONL log if that chat's DB cache is empty

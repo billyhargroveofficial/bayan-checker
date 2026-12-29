@@ -219,6 +219,16 @@ PolicyDecision evaluate_multimodal_policy(
         return {PolicyVerdict::ForceNormVeto, "veto_ocr_screenshot_diff_image", false};
     }
 
+    // VETO 1d2: Asymmetric Editorial caption vs Usable OCR screenshot on unrelated topics
+    const bool asym_ed_vs_ocr =
+        (q_long_ed && k_ot >= OcrQualityTier::Usable && e->ocr_body_prefix.size() >= 80 && q_ot == OcrQualityTier::None) ||
+        (k_long_ed && q_ot >= OcrQualityTier::Usable && q.ocr_body_canon.size() >= 80 && k_ot == OcrQualityTier::None);
+    if (both_vis && asym_ed_vs_ocr && !strong_vis_match &&
+        cand.cos_v < 0.91f && cand.phash_sim < 0.65f &&
+        !has_xm_verbatim_quote && cos_xm < 0.82f && xm_wc < 0.10f) {
+        return {PolicyVerdict::ForceNormVeto, "veto_asymmetric_editorial_vs_ocr_conflict", false};
+    }
+
     // VETO 1e: Extreme aspect banner strips (>= 4:1)
     if (both_vis && extreme_aspect && !strong_vis_match && !has_clean_ocr_match &&
         !has_xm_verbatim_quote && cos_xm < 0.86f) {
@@ -814,8 +824,7 @@ BayanResult BayanClassifier::classify(LogicalPost& post, bool ingest_after, floa
             // Calibrate severity tier from TRUE duplicate count (stats.cnt_dup), age, and v2 head posterior
             int reps = std::max(1, stats.cnt_dup);
             double oldest_dt = std::max(top.dt_sec, stats.dup_first_dt);
-            if (reps >= 3 || (reps >= 2 && oldest_dt >= 3.0 * 86400.0) ||
-                (res.probs[3] >= 0.65f && (reps >= 2 || oldest_dt >= 2.0 * 86400.0))) {
+            if (reps >= 3 || (reps >= 2 && oldest_dt >= 2.0 * 86400.0)) {
                 res.cls = BayanClass::GigaBayan;
             } else if (reps >= 2 || oldest_dt >= 86400.0 ||
                        (res.probs[2] >= 0.80f && oldest_dt >= 18000.0)) {
