@@ -138,6 +138,25 @@ def export_model(quant_mode: str = "q8_0"):
     head.load_state_dict(ckpt["state_dict"])
     tau_bayan = float(ckpt["tau_bayan"])
 
+    # Optional v3 NewsGateHead (backward-compatible extension inside BYAN0001!)
+    news_ckpt_path = os.path.join(OUT_DIR, "news_gate_head.pt")
+    news_ckpt = None
+    tau_news = 0.0
+    tau_news_floor = 0.0
+    feature_flags = 0
+    news_head_ver = 0
+    news_meta_dim = 0
+    news_aux_classes = 0
+    if os.path.exists(news_ckpt_path):
+        news_ckpt = torch.load(news_ckpt_path, map_location="cpu", weights_only=False)
+        tau_news = float(news_ckpt.get("tau_news", 0.50))
+        tau_news_floor = float(news_ckpt.get("tau_news_floor", 0.15))
+        feature_flags = (1 << 0) | (1 << 3)  # BYAN_FLAG_NEWS_GATE_V1 | BYAN_FLAG_NEWS_TEMP_BAKED
+        news_head_ver = 1
+        news_meta_dim = 24
+        news_aux_classes = 6
+        print(f"[Export] Including v3 NewsGateHead (tau_news={tau_news:.4f}, floor={tau_news_floor:.2f})")
+
     tensors = []  # list of (name, dtype, shape, raw_bytes)
 
     def add_tensor(name: str, arr: np.ndarray, force_dtype: int | None = None):
@@ -226,6 +245,11 @@ def export_model(quant_mode: str = "q8_0"):
     for k, v in head.state_dict().items():
         add_tensor(f"h.{k}", v.detach().cpu().numpy(), force_dtype=DTYPE_FP32)
 
+    # --- 3b. Optional v3 NewsGateHead (26 FP32 tensors, 438.6 KiB) ---
+    if news_ckpt is not None:
+        for k, v in news_ckpt["state_dict"].items():
+            add_tensor(f"n.{k}", v.detach().cpu().numpy(), force_dtype=DTYPE_FP32)
+
     # --- 4. Tokenizer blob ---
     tok_blob = build_tokenizer_blob(tok)
 
@@ -267,7 +291,7 @@ def export_model(quant_mode: str = "q8_0"):
         cur_off = align_up(cur_off + len(raw))
 
     hdr = struct.pack(
-        "<8sIIQQQQf6I3f5If",
+        "<8sIIQQQQf6I3f5IfffIBBBB",
         MAGIC,
         1,
         len(tensors),
@@ -280,9 +304,15 @@ def export_model(quant_mode: str = "q8_0"):
         160000.0, 10000.0, 1e-5,
         384, 12, 6, 1536, 256,
         1e-6,
+        tau_news,
+        tau_news_floor,
+        feature_flags,
+        news_head_ver,
+        news_meta_dim,
+        news_aux_classes,
+        0,
     )
-    assert len(hdr) <= header_size
-    hdr = hdr.ljust(header_size, b"\x00")
+    assert len(hdr) == header_size, f"Expected 128B header, got {len(hdr)}"
 
     out_path = os.path.join(OUT_DIR, f"parilka_bayan_{quant_mode}.byan")
     with open(out_path, "wb") as f:
@@ -404,9 +434,15 @@ def generate_golden_and_tokenizer_tests(tok, m_t, m_v, head):
             "logits": logits.numpy().tolist(), "probs": probs.numpy().tolist(),
         })
 
+    golden_obj = {"texts": text_goldens, "vision": vis_goldens, "head": head_goldens}
+    news_ckpt_path = os.path.join(OUT_DIR, "news_gate_head.pt")
+    if os.path.exists(news_ckpt_path):
+        nckpt = torch.load(news_ckpt_path, map_location="cpu", weights_only=False)
+        if "parity_cases" in nckpt:
+            golden_obj["news_gate"] = nckpt["parity_cases"]
     golden_path = os.path.join(OUT_DIR, "golden_parity.json")
     with open(golden_path, "w", encoding="utf-8") as f:
-        json.dump({"texts": text_goldens, "vision": vis_goldens, "head": head_goldens}, f)
+        json.dump(golden_obj, f)
     print(f"[Golden] Wrote PyTorch reference parity bundle -> {golden_path}")
 
 

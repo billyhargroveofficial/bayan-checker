@@ -58,7 +58,7 @@ bool CacheStore::open(const std::string& db_path) {
         close();
         return false;
     }
-    // Backwards-compatible v2 schema migrations (ignore error when column already exists)
+    // Backwards-compatible v2 & v3 schema migrations (ignore error when column already exists)
     const char* migrations[] = {
         "ALTER TABLE posts ADD COLUMN cap_kind INTEGER NOT NULL DEFAULT 0;",
         "ALTER TABLE posts ADD COLUMN ocr_tier INTEGER NOT NULL DEFAULT 0;",
@@ -67,6 +67,11 @@ bool CacheStore::open(const std::string& db_path) {
         "ALTER TABLE posts ADD COLUMN has_ocr INTEGER NOT NULL DEFAULT 0;",
         "ALTER TABLE posts ADD COLUMN ocr_emb BLOB;",
         "ALTER TABLE posts ADD COLUMN aspect_q8 INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN media_kind INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN is_forwarded INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN is_reply INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN news_aux_cls INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE posts ADD COLUMN p_is_news REAL NOT NULL DEFAULT 0.65;",
     };
     for (const char* msql : migrations) {
         char* merr = nullptr;
@@ -115,7 +120,8 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
         "SELECT chat_id, msg_id, ts, from_id, fwd_chat_id, fwd_msg_id, media_group_id, "
         "text_sha16, file_unique_id, canon_prefix, urls_joined, text_len, has_text, has_vis, "
         "prev_bayan_class, dhash64, phash64, text_emb, vis_emb, "
-        "cap_kind, ocr_tier, ocr_mean_conf, ocr_body_prefix, has_ocr, ocr_emb, aspect_q8 "
+        "cap_kind, ocr_tier, ocr_mean_conf, ocr_body_prefix, has_ocr, ocr_emb, aspect_q8, "
+        "media_kind, is_forwarded, is_reply, news_aux_cls, p_is_news "
         "FROM posts WHERE ts >= ? ORDER BY ts ASC, msg_id ASC";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
@@ -160,6 +166,12 @@ size_t CacheStore::warmup_from_db(int64_t now_ts) {
             e.has_ocr = 0;
         }
         e.aspect_q8 = static_cast<uint16_t>(sqlite3_column_int(st, 25));
+        e.media_kind = static_cast<uint8_t>(sqlite3_column_int(st, 26));
+        e.is_forwarded = static_cast<uint8_t>(sqlite3_column_int(st, 27));
+        if (e.is_forwarded == 0 && e.fwd_chat_id != 0) e.is_forwarded = 1;
+        e.is_reply = static_cast<uint8_t>(sqlite3_column_int(st, 28));
+        e.news_aux_cls = static_cast<uint8_t>(sqlite3_column_int(st, 29));
+        e.p_is_news = static_cast<float>(sqlite3_column_double(st, 30));
         auto& dq = rings_[e.chat_id];
         dq.push_back(std::move(e));
         if (dq.size() > MAX_RING_ENTRIES) dq.pop_front();
@@ -194,8 +206,9 @@ void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
             "(chat_id,msg_id,ts,from_id,fwd_chat_id,fwd_msg_id,media_group_id,"
             "text_sha16,file_unique_id,canon_prefix,urls_joined,text_len,has_text,has_vis,"
             "prev_bayan_class,dhash64,phash64,text_emb,vis_emb,"
-            "cap_kind,ocr_tier,ocr_mean_conf,ocr_body_prefix,has_ocr,ocr_emb,aspect_q8) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+            "cap_kind,ocr_tier,ocr_mean_conf,ocr_body_prefix,has_ocr,ocr_emb,aspect_q8,"
+            "media_kind,is_forwarded,is_reply,news_aux_cls,p_is_news) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) == SQLITE_OK) {
             std::string uj = join_urls(entry.canonical_urls);
@@ -237,6 +250,11 @@ void CacheStore::insert(const CachedEntry& entry, bool persist_db) {
                 sqlite3_bind_null(st, 25);
             }
             sqlite3_bind_int(st, 26, entry.aspect_q8);
+            sqlite3_bind_int(st, 27, entry.media_kind);
+            sqlite3_bind_int(st, 28, entry.is_forwarded);
+            sqlite3_bind_int(st, 29, entry.is_reply);
+            sqlite3_bind_int(st, 30, entry.news_aux_cls);
+            sqlite3_bind_double(st, 31, entry.p_is_news);
             sqlite3_step(st);
             sqlite3_finalize(st);
         }
@@ -458,14 +476,15 @@ std::vector<CandidateMatch> CacheStore::search_7d(
         float cos_ocr = (has_ocr && e.has_ocr && ocr_emb)
                             ? dot_f32_f32(ocr_emb, e.ocr_emb.data(), EMB_DIM) : 0.0f;
 
-        // Cross-modal similarity: ONLY Editorial user text <-> Usable+ OCR (prevents stub-caption cross-modal FP)
+        // Cross-modal similarity: ONLY Editorial user text with non-empty canon_text <-> Usable+ OCR
         float cos_xm = 0.0f;
-        if (has_text && post.cap_kind == CaptionKind::Editorial && text_emb && e.has_ocr &&
+        if (has_text && post.cap_kind == CaptionKind::Editorial && !post.canon_text.empty() &&
+            text_emb && e.has_ocr &&
             e.ocr_tier >= static_cast<uint8_t>(OcrQualityTier::Usable)) {
             cos_xm = std::max(cos_xm, dot_f32_f32(text_emb, e.ocr_emb.data(), EMB_DIM));
         }
         if (has_ocr && post.ocr_tier >= OcrQualityTier::Usable && ocr_emb && e.has_text &&
-            e.cap_kind == static_cast<uint8_t>(CaptionKind::Editorial)) {
+            e.cap_kind == static_cast<uint8_t>(CaptionKind::Editorial) && !e.canon_prefix.empty()) {
             cos_xm = std::max(cos_xm, dot_f32_f32(ocr_emb, e.text_emb.data(), EMB_DIM));
         }
 
@@ -514,10 +533,12 @@ std::vector<CandidateMatch> CacheStore::search_7d(
             cos_t = 0.0f;
             ex_txt = false;
         }
-        // Stub-caption trap guardrail (M32-M35): two DIFFERENT images (cosV < 0.72) sharing only a Stub caption
-        if (has_vis && e.has_vis && cos_v < 0.72f &&
-            (post.cap_kind == CaptionKind::Stub || e.cap_kind == static_cast<uint8_t>(CaptionKind::Stub)) &&
-            cos_ocr < 0.88f) {
+        // Stub/UrlOnly trap guardrail (fixes #5697 vs #1096 and M32-M35!):
+        const bool q_stub_or_url = (post.cap_kind == CaptionKind::Stub || post.cap_kind == CaptionKind::UrlOnly);
+        const bool k_stub_or_url = (e.cap_kind == static_cast<uint8_t>(CaptionKind::Stub) ||
+                                    e.cap_kind == static_cast<uint8_t>(CaptionKind::UrlOnly));
+        if ((q_stub_or_url && k_stub_or_url && !(has_vis && e.has_vis && cos_v >= 0.72f)) ||
+            (has_vis && e.has_vis && cos_v < 0.72f && (q_stub_or_url || k_stub_or_url) && cos_ocr < 0.88f)) {
             cos_t = 0.0f;
             ex_txt = false;
         }

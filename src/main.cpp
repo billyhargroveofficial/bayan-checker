@@ -198,7 +198,41 @@ int run_parity(BayanEngine& engine, const std::string& tok_json_path, const std:
         std::fprintf(stdout, "[Gate 2c: FusionHead Parity]     argmax=%d/%d | max_prob_diff=%.7f\n",
                      argmax_ok, head_tot, max_h_diff);
 
-        if (min_t_cos < 0.995f || (vis_checked > 0 && min_v_cos < 0.985f) || max_h_diff > 1e-4f) ++failures;
+        // 2d. NewsGateHead exact FP32 parity (v3)
+        float max_n_diff = 0.0f;
+        int news_checked = 0;
+        if (root.has("news_gate") && root.at("news_gate").is_array() && engine.has_news_gate()) {
+            for (const auto& item : root.at("news_gate").arr) {
+                ++news_checked;
+                float et[EMB_DIM], eo[EMB_DIM], ev[EMB_DIM];
+                for (int i = 0; i < EMB_DIM; ++i) {
+                    et[i] = static_cast<float>(item.at("e_t").arr[i].as_double());
+                    eo[i] = static_cast<float>(item.at("e_ocr").arr[i].as_double());
+                    ev[i] = static_cast<float>(item.at("e_v").arr[i].as_double());
+                }
+                NewsGateHead::Input nin;
+                nin.e_t = et; nin.e_ocr = eo; nin.e_v = ev;
+                nin.has_t   = static_cast<float>(item.at("has_t").as_double());
+                nin.has_ocr = static_cast<float>(item.at("has_ocr").as_double());
+                nin.has_v   = static_cast<float>(item.at("has_v").as_double());
+                for (int j = 0; j < NEWS_META_DIM; ++j) {
+                    nin.meta[j] = static_cast<float>(item.at("meta").arr[j].as_double());
+                }
+                NewsGateHead::Output nout;
+                engine.predict_news(nin, nout);
+                float rp = static_cast<float>(item.at("p_news").as_double());
+                max_n_diff = std::max(max_n_diff, std::fabs(nout.p_news - rp));
+                for (int c = 0; c < NEWS_AUX_CLASSES; ++c) {
+                    float ap = static_cast<float>(item.at("aux_probs").arr[c].as_double());
+                    max_n_diff = std::max(max_n_diff, std::fabs(nout.aux_probs[c] - ap));
+                }
+            }
+            std::fprintf(stdout, "[Gate 2d: NewsGateHead Parity]   checked=%d | max_prob_diff=%.7f\n",
+                         news_checked, max_n_diff);
+        }
+
+        if (min_t_cos < 0.995f || (vis_checked > 0 && min_v_cos < 0.985f) ||
+            max_h_diff > 1e-4f || (news_checked > 0 && max_n_diff > 1e-4f)) ++failures;
     }
 
     std::fprintf(stdout, "[Parity] Peak RSS = %.2f MiB | Status = %s\n",
@@ -284,6 +318,15 @@ int run_bench(BayanEngine& engine, int iters, bool also_scalar) {
         auto c = tmp_cache.search_7d(qp, emb, true, nullptr, false, nullptr, false, st);
         (void)c;
     }, 30);
+
+    if (engine.has_news_gate()) {
+        NewsGateHead::Input nin;
+        nin.e_t = emb; nin.e_ocr = emb; nin.e_v = emb;
+        nin.has_t = 1.0f; nin.has_ocr = 1.0f; nin.has_v = 1.0f;
+        nin.meta[21] = 1.0f; nin.meta[22] = 1.0f; nin.meta[23] = 1.0f;
+        NewsGateHead::Output nout;
+        bench_fn("NewsGateHead v3 (FP32, 3-mod)", [&]() { engine.predict_news(nin, nout); }, 200);
+    }
 
     (void)t128_neon;
     std::fprintf(stdout, "Peak RSS: %.2f MiB\n", peak_rss_mb());

@@ -24,7 +24,39 @@ struct DecodedImage {
 // Implemented in image_ops.cpp (compiles stb_image.h once + zero-temp-file stdin PGM Tesseract TSV OCR)
 bool decode_image_memory(const uint8_t* data, size_t size, DecodedImage& out);
 bool decode_image_file(const std::string& path, DecodedImage& out);
-OcrResult extract_image_ocr_tsv(const DecodedImage& img, size_t max_bytes = 1200);
+OcrResult extract_image_ocr_tsv(const DecodedImage& img, size_t max_bytes = 1200, int timeout_ms = 2000);
+
+// Detects almost-black or uniform solid video covers/thumbnails (kills dhash=0 / cosV=0.999 video collapses!)
+inline bool is_flat_or_black_frame(const DecodedImage& img) {
+    if (img.width <= 0 || img.height <= 0 || img.rgb.empty()) return true;
+    int hist[256] = {0};
+    const int step_y = std::max(1, img.height / 32);
+    const int step_x = std::max(1, img.width / 32);
+    int total = 0;
+    for (int y = 0; y < img.height; y += step_y) {
+        const uint8_t* row = img.rgb.data() + static_cast<size_t>(y) * img.width * 3;
+        for (int x = 0; x < img.width; x += step_x) {
+            const uint8_t* p = row + x * 3;
+            int luma = (77 * p[0] + 150 * p[1] + 29 * p[2]) >> 8;
+            hist[std::clamp(luma, 0, 255)]++;
+            ++total;
+        }
+    }
+    if (total == 0) return true;
+    int lo_target = std::max(1, total * 2 / 100);
+    int hi_target = std::max(1, total * 98 / 100);
+    int acc = 0, p2 = 0, p98 = 255;
+    for (int v = 0; v < 256; ++v) {
+        acc += hist[v];
+        if (acc >= lo_target) { p2 = v; break; }
+    }
+    acc = 0;
+    for (int v = 0; v < 256; ++v) {
+        acc += hist[v];
+        if (acc >= hi_target) { p98 = v; break; }
+    }
+    return (p98 - p2) < 18;
+}
 
 // Fast L1-Resident Row-Major Sliding Ring-Buffer Letterbox + Antialiased Separable Bilinear Resize -> 224x224 CHW
 inline void preprocess_image_224_chw(const DecodedImage& img, float out_chw[3 * 224 * 224]) {
@@ -494,7 +526,7 @@ inline float detect_skew_angle_deg(const DecodedImage& img) {
     };
     double peak_ratio = band_mass(best_bin, 2) / total_w;
     double card_ratio = band_mass(0, 3) / total_w;
-    if (peak_ratio < 0.095 || peak_ratio < card_ratio * 1.40) return 0.0f;
+    if (peak_ratio < 0.14 || peak_ratio < card_ratio * 2.00) return 0.0f;
 
     // Sub-degree parabolic refinement around best_bin
     double y0 = sm[(best_bin + 89) % 90];

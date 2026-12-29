@@ -41,6 +41,7 @@ private:
         int64_t msg_id = 0;
         std::string file_id;
         std::string file_unique_id;
+        MediaKind media_kind = MediaKind::None;
         bool has_image = false;
     };
 

@@ -576,23 +576,81 @@ inline std::string trim_ws(std::string_view sv) {
     return std::string(sv.substr(a, b - a));
 }
 
+inline bool has_bot_mention_or_cmd(std::string_view raw) {
+    if (raw.empty()) return false;
+    static const std::regex bot_re(
+        R"((?:^|[\s(])(?:@[A-Za-z0-9_]{3,}bot\b|/[A-Za-z][A-Za-z0-9_]{1,31}(?:@[A-Za-z0-9_]+)?\b))",
+        std::regex::icase);
+    return std::regex_search(raw.begin(), raw.end(), bot_re);
+}
+
+inline std::string strip_urls_and_bot_pings(std::string_view s) {
+    if (s.empty()) return {};
+    static const std::regex url_re(
+        R"((?:https?://|(?:^|[\s(\[<])(?:t\.me|youtu\.be|(?:www\.|m\.|mobile\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|xcancel\.com|youtube\.com))/)[^\s<>\"'\)\]]+)",
+        std::regex::icase);
+    static const std::regex bot_re(R"((?:^|[\s(])@[A-Za-z0-9_]{3,}bot\b)", std::regex::icase);
+    std::string out(s);
+    out = std::regex_replace(out, url_re, " ");
+    out = std::regex_replace(out, bot_re, " ");
+    return out;
+}
+
 inline bool is_tg_footer_line(const std::string& line) {
     std::string lo = utf8_lower_ru(line);
     if (lo.find("подписаться") != std::string::npos ||
         lo.find("подпишись") != std::string::npos ||
+        lo.find("наш канал") != std::string::npos ||
+        lo.find("источник:") != std::string::npos ||
+        lo.find("мы в max") != std::string::npos ||
+        lo.find("читать далее") != std::string::npos ||
+        lo.find("прислать новость") != std::string::npos ||
+        lo.find("подписывайтесь") != std::string::npos ||
         lo.find("erid:") != std::string::npos ||
         line.rfind("\xF0\x9F\x91\x89", 0) == 0) {
         return true;
     }
-    if (!lo.empty() && lo[0] == '@' && lo.find(' ') == std::string::npos) {
+    if (!lo.empty() && lo[0] == '@' && lo.find(' ') == std::string::npos && lo.size() <= 40) {
         return true;
     }
     return false;
 }
 
-inline std::string clean_neural_text(std::string_view raw) {
+inline bool detect_tg_footer(std::string_view raw) {
+    if (raw.empty()) return false;
+    std::string lo = utf8_lower_ru(raw);
+    static const char* kFooters[] = {
+        "подписаться", "подпишись", "наш канал", "источник:", "erid:",
+        "\xF0\x9F\x91\x89", "мы в max", "читать далее", "прислать новость", "подписывайтесь"
+    };
+    for (const char* m : kFooters) {
+        if (lo.find(m) != std::string::npos) return true;
+    }
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        std::string ln = trim_ws(nl == std::string::npos ? raw.substr(pos) : raw.substr(pos, nl - pos));
+        if (!ln.empty()) lines.push_back(std::move(ln));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    if (lines.size() >= 2) {
+        std::string last = utf8_lower_ru(lines.back());
+        if (!last.empty() && last[0] == '@' && last.find(' ') == std::string::npos &&
+            last.size() <= 40 && !(last.size() >= 3 && last.compare(last.size() - 3, 3, "bot") == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::string clean_neural_text(std::string_view raw, bool strip_urls_bots = true) {
     if (raw.empty()) return {};
     std::string s = strip_invisible_utf8(raw);
+    if (strip_urls_bots) {
+        s = strip_urls_and_bot_pings(s);
+    }
 
     std::vector<std::string> lines;
     size_t pos = 0;
@@ -647,6 +705,9 @@ inline std::vector<std::string> extract_canonical_urls(const std::string& raw) {
     static const std::regex yt_watch_re(
         R"((?:^|://(?:[a-z0-9-]+\.)?)(?:youtube\.com|youtube-nocookie\.com)/watch\?(?:[^#\s]*&)?v=([A-Za-z0-9_-]{11}))",
         std::regex::icase);
+    static const std::regex yt_playlist_re(
+        R"((?:^|://(?:[a-z0-9-]+\.)?)(?:youtube\.com|youtube-nocookie\.com)/playlist\?(?:[^#\s]*&)?list=([A-Za-z0-9_-]{6,}))",
+        std::regex::icase);
     static const std::regex x_re(
         R"((?:^|://(?:[a-z0-9-]+\.)?)(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|xcancel\.com|twittpr\.com|nitter\.[a-z0-9.-]+)/(?:i/web|[^/\s]+)/status(?:es)?/(\d+))",
         std::regex::icase);
@@ -688,6 +749,10 @@ inline std::vector<std::string> extract_canonical_urls(const std::string& raw) {
             std::regex_search(u, m, yt_path_re) ||
             std::regex_search(u, m, yt_watch_re)) {
             urls.push_back("yt:" + m[1].str());
+            continue;
+        }
+        if (std::regex_search(u, m, yt_playlist_re)) {
+            urls.push_back("yt:pl:" + m[1].str());
             continue;
         }
         if (std::regex_search(u, m, yt_chan_re)) {
@@ -736,8 +801,9 @@ inline std::vector<std::string> extract_canonical_urls(const std::string& raw) {
                 break;
             }
         }
-        // Never emit generic parameterless endpoints (prevents unrelated YouTube watch/shorts collisions)
-        if (lo == "youtube.com/watch" || lo == "youtube-nocookie.com/watch") {
+        // Never emit generic parameterless endpoints (prevents unrelated YouTube watch/shorts/playlist collisions)
+        if (lo == "youtube.com/watch" || lo == "youtube-nocookie.com/watch" ||
+            lo == "youtube.com/playlist" || lo == "youtube-nocookie.com/playlist") {
             continue;
         }
         if (!query.empty()) {
@@ -922,8 +988,9 @@ inline WordOverlap content_word_overlap(std::string_view a, std::string_view b) 
 }
 
 inline CaptionKind classify_caption(std::string_view cap_canon, bool has_urls) {
-    if (cap_canon.size() < 12 && !has_urls) return CaptionKind::Empty;
-    if (has_urls) return CaptionKind::Editorial;
+    if (cap_canon.size() < 12) {
+        return has_urls ? CaptionKind::UrlOnly : CaptionKind::Empty;
+    }
     int words = 0;
     size_t i = 0;
     while (i < cap_canon.size()) {
@@ -934,6 +1001,204 @@ inline CaptionKind classify_caption(std::string_view cap_canon, bool has_urls) {
     }
     if (cap_canon.size() < 80 || words < 6) return CaptionKind::Stub;
     return CaptionKind::Editorial;
+}
+
+// Exact 1:1 mirror of Python extract_news_meta_24() in train_v3_news_gate.py!
+inline void extract_news_meta_features(
+    const LogicalPost& post, bool has_text, bool has_vis, bool has_ocr,
+    float out_meta[NEWS_META_DIM])
+{
+    for (int i = 0; i < NEWS_META_DIM; ++i) out_meta[i] = 0.0f;
+
+    const auto mk = post.media_kind;
+    const bool is_photo = (mk == MediaKind::Photo || mk == MediaKind::ImageDoc ||
+                           (mk == MediaKind::None && post.has_image));
+    const bool is_video = (mk == MediaKind::Video || mk == MediaKind::VideoNote);
+    const bool is_anim_other = (mk == MediaKind::Animation || mk == MediaKind::Document ||
+                                mk == MediaKind::Audio || mk == MediaKind::Sticker);
+    const bool is_text_only = (!is_photo && !is_video && !is_anim_other);
+
+    out_meta[0] = is_photo ? 1.0f : 0.0f;
+    out_meta[1] = is_video ? 1.0f : 0.0f;
+    out_meta[2] = is_anim_other ? 1.0f : 0.0f;
+    out_meta[3] = is_text_only ? 1.0f : 0.0f;
+    out_meta[4] = post.is_forwarded ? 1.0f : 0.0f;
+    const bool fwd_is_channel = post.is_forwarded &&
+        (post.fwd_chat_id < 0 || post.fwd_type == "channel" || post.fwd_type == "legacy_chat" ||
+         (post.fwd_chat_id == 0 && post.fwd_type != "user"));
+    out_meta[5] = fwd_is_channel ? 1.0f : 0.0f;
+
+    // Collect canonical URLs + raw URL substrings (lowercased)
+    std::string all_url_str;
+    for (const auto& u : post.canonical_urls) {
+        if (!all_url_str.empty()) all_url_str.push_back(' ');
+        all_url_str += utf8_lower_ru(u);
+    }
+    static const std::regex url_re(
+        R"((?:https?://|(?:^|[\s(\[<])(?:t\.me|youtu\.be|(?:www\.|m\.|mobile\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|xcancel\.com|youtube\.com))/)[^\s<>\"'\)\]]+)",
+        std::regex::icase);
+    bool raw_has_url = false;
+    if (!post.raw_text.empty()) {
+        auto it = std::sregex_iterator(post.raw_text.begin(), post.raw_text.end(), url_re);
+        auto end = std::sregex_iterator();
+        for (; it != end; ++it) {
+            raw_has_url = true;
+            if (!all_url_str.empty()) all_url_str.push_back(' ');
+            all_url_str += utf8_lower_ru(it->str());
+        }
+    }
+
+    auto has_any_substr = [&](const char* const* arr, size_t n) -> bool {
+        for (size_t i = 0; i < n; ++i) {
+            if (all_url_str.find(arr[i]) != std::string::npos) return true;
+        }
+        return false;
+    };
+    static const char* kXDomains[] = {
+        "x:", "x.com/", "twitter.com/", "fxtwitter.com/", "vxtwitter.com/",
+        "fixupx.com/", "fixvx.com/", "xcancel.com/"
+    };
+    static const char* kNonNewsDomains[] = {
+        "ig:", "instagram.com", "tiktok.com", "ozon.ru", "wildberries.ru", "wb.ru",
+        "avito.ru", "dns-shop.ru", "market.yandex", "spotify.com", "music.yandex",
+        "mathacademy.com", "nareshka", "stepik.org", "twitch.tv", "steampowered.com",
+        "steamcommunity.com", "youtube.com/playlist", "yt:pl:", "patch.gg", "strava.com",
+        "duolingo.com", "t.me/tribute", "tribute.tg", "wb.by", "kufar.by"
+    };
+    static const char* kNewsDomains[] = {
+        "tg:", "t.me/", "arxiv.org", "habr.com", "vc.ru", "meduza.io", "rbc.ru",
+        "tass.ru", "ria.ru", "kommersant.ru", "reuters.com", "bloomberg.com",
+        "techcrunch.com", "theverge.com", "wired.com", "wsj.com", "nytimes.com",
+        "ft.com", "bbc.com", "bbc.co.uk", "cnn.com", "openai.com", "anthropic.com",
+        "deepmind.google", "blog.google", "github.com", "huggingface.co",
+        "substack.com", "cnews.ru", "ixbt.com", "3dnews.ru", "overclockers.ru",
+        "forklog.com", "lenta.ru", "forbes.ru", "interfax.ru", "vedomosti.ru",
+        "theinformation.com", "arstechnica.com", "nature.com", "science.org",
+        "artificialanalysis.ai", "cursor.com", "deepseek.com"
+    };
+
+    const bool has_x = has_any_substr(kXDomains, sizeof(kXDomains) / sizeof(kXDomains[0]));
+    const bool has_non_news = has_any_substr(kNonNewsDomains, sizeof(kNonNewsDomains) / sizeof(kNonNewsDomains[0]));
+    const bool has_news_dom = !has_non_news && has_any_substr(kNewsDomains, sizeof(kNewsDomains) / sizeof(kNewsDomains[0]));
+    const bool has_any_url = !post.canonical_urls.empty() || raw_has_url;
+
+    out_meta[6] = has_news_dom ? 1.0f : 0.0f;
+    out_meta[7] = has_non_news ? 1.0f : 0.0f;
+    out_meta[8] = has_x ? 1.0f : 0.0f;
+    out_meta[9] = has_any_url ? 1.0f : 0.0f;
+
+    const float log1001 = std::log(1001.0f);
+    out_meta[10] = std::min(1.0f, std::log1p(static_cast<float>(post.clean_text.size())) / log1001);
+    out_meta[11] = std::min(1.0f, std::log1p(static_cast<float>(post.ocr_body_canon.size())) / log1001);
+    out_meta[12] = static_cast<float>(std::clamp<int>(static_cast<int>(post.ocr_tier), 0, 2)) / 2.0f;
+    out_meta[13] = std::clamp(post.ocr_mean_conf / 100.0f, 0.0f, 1.0f);
+
+    // [14] headline / breaking / attribution marker
+    bool head_hit = false;
+    static const char* kBreakEmoji[] = {
+        "\xE2\x9A\xA1", "\xE2\x80\xBC", "\xE2\x9D\x97",
+        "\xF0\x9F\x9A\xA8", "\xF0\x9F\x94\xA5", "\xF0\x9F\x93\xA2", "\xF0\x9F\x94\xB4"
+    };
+    for (const char* em : kBreakEmoji) {
+        if (post.raw_text.find(em) != std::string::npos) { head_hit = true; break; }
+    }
+    if (!head_hit && !post.raw_text.empty()) {
+        std::string_view pref = std::string_view(post.raw_text).substr(0, std::min<size_t>(post.raw_text.size(), 220));
+        if (pref.find(" \xE2\x80\x94 ") != std::string_view::npos ||
+            pref.find(" \xE2\x80\x93 ") != std::string_view::npos) {
+            head_hit = true;
+        }
+    }
+    if (!head_hit) {
+        std::string comb_low = utf8_lower_ru(post.clean_text + " " + post.ocr_body_canon);
+        static const char* kHeadVerbs[] = {
+            "выпустил", "представил", "заявил", "сообщает", "сообщил", "анонсировал",
+            "запретил", "одобрил", "по данным", "срочно", "утвердил", "подписал",
+            "опубликовал", "раскрыл", "запустил", "объявил", "обязал", "оштрафовал",
+            "breaking", "released", "announced", "launches", "launched", "according to",
+            "reports that", "unveiled", "introduces", "introducing", "open-sourced",
+            "swe-bench", "cursorbench", "frontiercode", "terminal-bench", "vals index",
+            "aa index", "intelligence index", "benchmark"
+        };
+        for (const char* v : kHeadVerbs) {
+            if (comb_low.find(v) != std::string::npos) { head_hit = true; break; }
+        }
+    }
+    out_meta[14] = head_hit ? 1.0f : 0.0f;
+
+    // [15] TG channel footer detected BEFORE stripping
+    out_meta[15] = (post.had_tg_footer || detect_tg_footer(post.raw_text)) ? 1.0f : 0.0f;
+
+    // [16] bot ping or chat reply
+    const bool bot_ping = post.has_bot_ping || has_bot_mention_or_cmd(post.raw_text);
+    out_meta[16] = bot_ping ? 1.0f : (post.is_reply_in_chat ? 0.5f : 0.0f);
+
+    // [17] 1st/2nd-person & casual chat word ratio on clean_text
+    if (!post.clean_text.empty()) {
+        static const std::unordered_set<std::string_view> kFirstPerson = {
+            "я", "мне", "меня", "мой", "моя", "мои", "мое", "мы", "нам",
+            "ты", "вы", "тебе", "вам", "ребят", "пацаны", "брат", "чел", "чувак",
+            "щас", "кста", "хз", "лол", "ахах", "ахаха", "пхах", "бля", "блять",
+            "ебать", "хуй", "пиздец", "снял", "фоткал", "встал", "отходил", "заходил",
+            "помогите", "подскажите", "коллеги", "глянь", "зацени", "привет",
+            "i'm", "my", "me", "guys", "lol", "lmao", "bro"
+        };
+        std::string lo = utf8_lower_ru(post.clean_text);
+        int total_w = 0, fp_w = 0;
+        size_t p = 0;
+        while (p < lo.size()) {
+            size_t st = p;
+            while (p < lo.size()) {
+                size_t prev = p;
+                uint32_t cp = detail::decode_utf8(lo, p);
+                if (!(detail::is_word_cp(cp) || cp == '\'')) { p = prev; break; }
+            }
+            if (p > st) {
+                ++total_w;
+                if (kFirstPerson.count(std::string_view(lo).substr(st, p - st))) ++fp_w;
+            }
+            if (p < lo.size()) (void)detail::decode_utf8(lo, p);
+        }
+        if (total_w > 0) {
+            out_meta[17] = std::min(1.0f, 3.0f * static_cast<float>(fp_w) / static_cast<float>(total_w));
+        }
+    }
+
+    // [18] question mark ratio on URL-stripped raw text
+    if (!post.raw_text.empty()) {
+        std::string no_url = std::regex_replace(post.raw_text, url_re, " ");
+        int qm = 0, sep = 0;
+        for (char ch : no_url) {
+            if (ch == '?') { ++qm; ++sep; }
+            else if (ch == '.' || ch == '!' || ch == '\n') { ++sep; }
+        }
+        out_meta[18] = std::min(1.0f, static_cast<float>(qm) / static_cast<float>(std::max(1, sep)));
+    }
+
+    // [19] digit density across clean_text + ocr_body_canon
+    {
+        std::string comb = post.clean_text + " " + post.ocr_body_canon;
+        int digits = 0, alnum = 0;
+        size_t p = 0;
+        while (p < comb.size()) {
+            uint32_t cp = detail::decode_utf8(comb, p);
+            if (cp >= '0' && cp <= '9') { ++digits; ++alnum; }
+            else if (detail::is_letter_cp(cp)) { ++alnum; }
+        }
+        if (alnum > 0) {
+            out_meta[19] = std::min(1.0f, 4.0f * static_cast<float>(digits) / static_cast<float>(alnum));
+        }
+    }
+
+    // [20] aspect_ratio_norm
+    if (has_vis && post.aspect_q8 > 0) {
+        float ar = static_cast<float>(post.aspect_q8) / 256.0f;
+        out_meta[20] = std::clamp((std::log2(std::max(ar, 0.0625f)) + 2.0f) / 4.0f, 0.0f, 1.0f);
+    }
+
+    out_meta[21] = has_text ? 1.0f : 0.0f;
+    out_meta[22] = has_vis ? 1.0f : 0.0f;
+    out_meta[23] = has_ocr ? 1.0f : 0.0f;
 }
 
 inline float text_script_lat_frac(std::string_view s, int& out_alpha) {

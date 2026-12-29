@@ -3,6 +3,7 @@
 #include "byan_format.hpp"
 #include "fusion_head.hpp"
 #include "gemm_kernels.hpp"
+#include "news_gate_head.hpp"
 #include "text_encoder.hpp"
 #include "tokenizer.hpp"
 #include "vision_encoder.hpp"
@@ -22,6 +23,7 @@ public:
         if (!text_enc_.init(file_)) return false;
         if (!vis_enc_.init(file_)) return false;
         if (!head_.init(file_)) return false;
+        if (!news_head_.init(file_)) return false;
         pool_ = std::make_unique<ThreadPool>(num_threads, pin_gold_cores);
         loaded_ = true;
         return true;
@@ -31,6 +33,8 @@ public:
     const ByanFile& file() const { return file_; }
     const ByteLevelBpeTokenizer& tokenizer() const { return tok_; }
     const FusionHead& head() const { return head_; }
+    const NewsGateHead& news_head() const { return news_head_; }
+    bool has_news_gate() const { return news_head_.is_enabled(); }
     int num_threads() const { return pool_ ? pool_->num_threads() : 1; }
 
     void set_force_scalar(bool v) { force_scalar_ = v; }
@@ -58,12 +62,17 @@ public:
         head_.forward(in, logits, probs);
     }
 
+    void predict_news(const NewsGateHead::Input& in, NewsGateHead::Output& out) const {
+        news_head_.forward(in, out);
+    }
+
 private:
     ByanFile file_;
     ByteLevelBpeTokenizer tok_;
     TextEncoder text_enc_;
     VisionEncoder vis_enc_;
     FusionHead head_;
+    NewsGateHead news_head_;
     std::unique_ptr<ThreadPool> pool_;
     TextEncoder::Scratch text_sc_;
     VisionEncoder::Scratch vis_sc_;

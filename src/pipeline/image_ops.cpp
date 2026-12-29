@@ -248,7 +248,7 @@ static OcrResult parse_tesseract_tsv(std::string_view tsv, size_t max_bytes = 12
     return out;
 }
 
-OcrResult extract_image_ocr_tsv(const DecodedImage& img, size_t max_bytes) {
+OcrResult extract_image_ocr_tsv(const DecodedImage& img, size_t max_bytes, int timeout_ms) {
     OcrResult empty;
     if (const char* dis = std::getenv("BAYAN_DISABLE_OCR"); dis && dis[0] == '1') return empty;
 
@@ -342,7 +342,7 @@ OcrResult extract_image_ocr_tsv(const DecodedImage& img, size_t max_bytes) {
     std::string raw_tsv;
     raw_tsv.reserve(16384);
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(timeout_ms, 300, 5000));
     bool timed_out = false;
 
     while (in_fd >= 0 || out_fd >= 0) {

@@ -155,8 +155,23 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
         return best ? best : &arr.arr.back();
     };
 
+    // Detect in-chat reply & bot pings
+    if (msg.has("reply_to_message") && msg.at("reply_to_message").is_object()) {
+        out.is_reply_in_chat = true;
+    }
+    if (msg.has("via_bot") && msg.at("via_bot").is_object()) {
+        out.has_bot_ping = true;
+    }
+    if (!out.raw_text.empty() && has_bot_mention_or_cmd(out.raw_text)) {
+        out.has_bot_ping = true;
+    }
+
+    // Strict MediaKind classification (NEVER conflate Video/Animation with Photo!)
+    out.media_kind = MediaKind::None;
+    out.has_image = false;
     if (msg.has("photo") && msg.at("photo").is_array() && !msg.at("photo").arr.empty()) {
         const Json* chosen = pick_photo_size(msg.at("photo"));
+        out.media_kind = MediaKind::Photo;
         out.has_image = true;
         file_id_out = chosen->at("file_id").as_str();
         out.file_unique_id = chosen->at("file_unique_id").as_str();
@@ -165,6 +180,7 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
         out.file_unique_id = doc.at("file_unique_id").as_str();
         std::string mime = doc.at("mime_type").as_str();
         if (mime.rfind("image/", 0) == 0) {
+            out.media_kind = MediaKind::ImageDoc;
             int64_t fsz = doc.at("file_size").as_int(0);
             if (fsz > 0 && fsz <= 2 * 1024 * 1024) {
                 out.has_image = true;
@@ -173,32 +189,35 @@ bool TelegramBotRunner::parse_message(const Json& msg, LogicalPost& out, std::st
                 out.has_image = true;
                 file_id_out = doc.at("thumbnail").at("file_id").as_str();
             }
+        } else {
+            out.media_kind = MediaKind::Document;
         }
     } else if (msg.has("video") && msg.at("video").is_object()) {
         const auto& v = msg.at("video");
+        out.media_kind = MediaKind::Video;
         out.file_unique_id = v.at("file_unique_id").as_str();
+        // Save cover/thumbnail file_id, but download ONLY if pre-encoder media gate allows!
         if (const Json* cov = pick_photo_size(v.at("cover"))) {
-            out.has_image = true;
             file_id_out = cov->at("file_id").as_str();
         } else if (v.has("thumbnail") && v.at("thumbnail").is_object()) {
-            out.has_image = true;
             file_id_out = v.at("thumbnail").at("file_id").as_str();
         }
     } else if (msg.has("animation") && msg.at("animation").is_object()) {
-        const auto& a = msg.at("animation");
-        out.file_unique_id = a.at("file_unique_id").as_str();
-        if (a.has("thumbnail") && a.at("thumbnail").is_object()) {
-            out.has_image = true;
-            file_id_out = a.at("thumbnail").at("file_id").as_str();
+        out.media_kind = MediaKind::Animation;
+        if (out.is_forwarded) {
+            out.file_unique_id = msg.at("animation").at("file_unique_id").as_str();
         }
     } else if (msg.has("video_note") && msg.at("video_note").is_object()) {
-        // NEVER visually embed video_note thumbnails (same person recording two voice-video circles
-        // always matches their own face/room!). Only track exact file_unique_id for FORWARDED circles.
+        out.media_kind = MediaKind::VideoNote;
         if (out.is_forwarded) {
             out.file_unique_id = msg.at("video_note").at("file_unique_id").as_str();
         }
     } else if (msg.has("sticker") && msg.at("sticker").is_object()) {
-        // Ignore reaction stickers (people reuse the same stickers constantly; not reposted news/memes)
+        out.media_kind = MediaKind::Sticker;
+        if (out.raw_text.empty() && out.canonical_urls.empty()) return false;
+    } else if ((msg.has("audio") && msg.at("audio").is_object()) ||
+               (msg.has("voice") && msg.at("voice").is_object())) {
+        out.media_kind = MediaKind::Audio;
         if (out.raw_text.empty() && out.canonical_urls.empty()) return false;
     }
     return true;
@@ -290,9 +309,10 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
     } else {
         mark_replied(post.chat_id, post.msg_id);
         std::fprintf(stdout,
-            "[SENT] chat=%lld msg=%lld -> %s (p=%.3f match=#%lld dt=%.0fs reason=%s %.1fms)\n",
+            "[SENT] chat=%lld msg=%lld -> %s (p=%.3f p_news=%.3f[%s] match=#%lld dt=%.0fs reason=%s %.1fms)\n",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
-            text.c_str(), res.p_bayan, static_cast<long long>(res.best_match_msg_id),
+            text.c_str(), res.p_bayan, res.p_is_news, news_aux_name(res.news_aux_cls),
+            static_cast<long long>(res.best_match_msg_id),
             res.best_match_dt_sec, res.reason.c_str(), res.latency_total_ms);
         std::fflush(stdout);
     }
@@ -382,7 +402,41 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
         }
         has_external_url = any_non_self;
     }
-    bool should_react = is_e2e_dm || (!cfg_.only_forwards) || post.is_forwarded || post.has_image || has_external_url;
+    post.has_external_url = has_external_url;
+    const std::string pre_canon = canonical_text(post.raw_text);
+    const CaptionKind pre_cap = classify_caption(pre_canon, has_external_url);
+
+    // Stage-0 Pre-Encoder Media Gate (0 ms drop for personal videos/GIFs/circles/stickers & short chat!)
+    if (!is_e2e_dm) {
+        if (post.media_kind == MediaKind::Animation ||
+            post.media_kind == MediaKind::VideoNote ||
+            post.media_kind == MediaKind::Sticker ||
+            post.media_kind == MediaKind::Audio) {
+            if (!post.is_forwarded && !has_external_url && pre_cap != CaptionKind::Editorial) {
+                return;
+            }
+        }
+        if (post.media_kind == MediaKind::Video) {
+            const bool video_eligible =
+                post.is_forwarded || has_external_url || (pre_cap == CaptionKind::Editorial);
+            if (!video_eligible) {
+                return; // Zero-cost drop of personal unforwarded videos (#5697, #405079, etc.)
+            }
+            if (!file_id.empty()) post.has_image = true;
+        }
+        if (post.media_kind == MediaKind::None || post.media_kind == MediaKind::Document) {
+            if (!post.is_forwarded && !has_external_url && pre_cap != CaptionKind::Editorial) {
+                return; // Drop short unforwarded personal chat (#1096) before USER2 & cache!
+            }
+        }
+    } else if (post.media_kind == MediaKind::Video && !file_id.empty()) {
+        post.has_image = true;
+    }
+
+    const bool media_can_react =
+        (post.media_kind == MediaKind::Photo || post.media_kind == MediaKind::ImageDoc) ||
+        (post.media_kind == MediaKind::Video && (post.is_forwarded || has_external_url || pre_cap == CaptionKind::Editorial));
+    bool should_react = is_e2e_dm || (!cfg_.only_forwards) || post.is_forwarded || media_can_react || has_external_url;
 
     if (!should_react && !post.has_image && post.canonical_urls.empty() && post.raw_text.size() < 50) {
         return;
@@ -426,13 +480,15 @@ void TelegramBotRunner::handle_logical_post(LogicalPost& post, const std::string
         send_bayan_reply(post, res);
     } else if (post.is_forwarded || post.has_image || has_external_url || is_e2e_dm || is_edit) {
         std::fprintf(stdout,
-            "[CHECK%s] chat=%lld msg=%lld fwd=%d img=%d url=%d cls=%d(%s) p_bayan=%.3f cosT=%.3f cosV=%.3f reason=%s %.1fms\n",
+            "[CHECK%s] chat=%lld msg=%lld med=%d fwd=%d img=%d url=%d cls=%d(%s) p_news=%.3f(%s) p_bayan=%.3f cosT=%.3f cosV=%.3f reason=%s ing=%d %.1fms\n",
             is_edit ? ":EDIT" : "",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
+            static_cast<int>(post.media_kind),
             post.is_forwarded ? 1 : 0, post.has_image ? 1 : 0, has_external_url ? 1 : 0,
             static_cast<int>(res.cls), bayan_label_ru(res.cls),
+            res.p_is_news, news_aux_name(res.news_aux_cls),
             res.p_bayan, res.best_cos_t, res.best_cos_v,
-            res.reason.c_str(), res.latency_total_ms);
+            res.reason.c_str(), res.ingested ? 1 : 0, res.latency_total_ms);
         std::fflush(stdout);
     }
 }
@@ -442,19 +498,37 @@ void TelegramBotRunner::handle_album(PendingAlbum& pa) {
     bool is_e2e_dm = (cfg_.e2e_dm_user_id != 0 && pa.post.chat_id == cfg_.e2e_dm_user_id);
     double grace = is_e2e_dm ? 0.0 : cfg_.same_sender_grace_sec;
 
+    bool has_external_url = !pa.post.canonical_urls.empty();
+    if (has_external_url && pa.post.chat_id < -1000000000000LL) {
+        std::string self_prefix = "tg:" + std::to_string(-(pa.post.chat_id + 1000000000000LL)) + "/";
+        bool any_non_self = false;
+        for (const auto& u : pa.post.canonical_urls) {
+            if (u.rfind(self_prefix, 0) != 0) { any_non_self = true; break; }
+        }
+        has_external_url = any_non_self;
+    }
+    pa.post.has_external_url = has_external_url;
+    const CaptionKind album_cap = classify_caption(canonical_text(pa.post.raw_text), has_external_url);
+
     BayanResult best_bayan;
     LogicalPost reply_target = pa.post;
     bool found_bayan = false;
 
     for (size_t i = 0; i < pa.items.size(); ++i) {
         const auto& it = pa.items[i];
+        // Pre-encoder media gate for album items (drop unforwarded personal videos in albums!)
+        if (!is_e2e_dm && it.media_kind == MediaKind::Video &&
+            !pa.post.is_forwarded && !has_external_url && album_cap != CaptionKind::Editorial) {
+            continue;
+        }
         LogicalPost item_post = pa.post;
         item_post.msg_id = it.msg_id; // Distinct PK per album photo in SQLite!
-        item_post.has_image = it.has_image;
+        item_post.media_kind = it.media_kind;
+        item_post.has_image = it.has_image || (it.media_kind == MediaKind::Video && !it.file_id.empty());
         item_post.file_unique_id = it.file_unique_id;
+        // Keep parent album canonical_urls on i > 0 so VETO 1g (ig:/x:/yt:) & NewsGate preserve URL context!
         if (i > 0) {
             item_post.raw_text.clear();
-            item_post.canonical_urls.clear();
         }
         if (item_post.has_image && !it.file_id.empty()) {
             if (item_post.file_unique_id.empty() || !cache_.has_vis_for_file_unique_id(item_post.file_unique_id)) {
@@ -518,7 +592,7 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
             chats_str += std::to_string(cfg_.allowed_chat_ids[i]);
         }
     }
-    std::fprintf(stdout, "[Bot] Started long-polling v2 (shadow=%s, only_forwards=%s, chats=[%s], offset=%lld)\n",
+    std::fprintf(stdout, "[Bot] Started long-polling v3 (news_gate=ON, shadow=%s, only_forwards=%s, chats=[%s], offset=%lld)\n",
                  cfg_.shadow_mode ? "ON" : "OFF",
                  cfg_.only_forwards ? "ON" : "OFF",
                  chats_str.c_str(),
@@ -602,7 +676,7 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
                     }
                 }
                 if (static_cast<int>(pa.items.size()) < cfg_.max_album_items) {
-                    pa.items.push_back({post.msg_id, std::move(file_id), post.file_unique_id, post.has_image});
+                    pa.items.push_back({post.msg_id, std::move(file_id), post.file_unique_id, post.media_kind, post.has_image});
                 }
                 pa.last_update = now_tp;
                 if (albums_.size() > 64) {

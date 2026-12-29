@@ -106,6 +106,10 @@ private:
                 p.fwd_chat_id = in.at("fwd_chat_id").as_int(0);
                 p.fwd_msg_id = in.at("fwd_msg_id").as_int(0);
                 p.raw_text = in.at("text").as_str();
+                p.is_reply_in_chat = in.at("is_reply_in_chat").as_bool(false);
+                if (in.has("media_kind")) {
+                    p.media_kind = static_cast<MediaKind>(in.at("media_kind").as_int(0));
+                }
                 bool ingest = in.at("ingest").as_bool(true);
 
                 // Optional local image path for local callers
@@ -119,6 +123,7 @@ private:
                             p.image_bytes.resize(static_cast<size_t>(sz));
                             std::fread(p.image_bytes.data(), 1, p.image_bytes.size(), f);
                             p.has_image = true;
+                            if (p.media_kind == MediaKind::None) p.media_kind = MediaKind::Photo;
                         }
                         std::fclose(f);
                     }
@@ -130,6 +135,10 @@ private:
                 out.obj["label"] = Json::make_str(bayan_label_ru(r.cls));
                 out.obj["emoji"] = Json::make_str(bayan_emoji(r.cls));
                 out.obj["p_bayan"] = Json::make_double(r.p_bayan);
+                out.obj["p_is_news"] = Json::make_double(r.p_is_news);
+                out.obj["cand_p_is_news"] = Json::make_double(r.cand_p_is_news);
+                out.obj["news_aux"] = Json::make_str(news_aux_name(r.news_aux_cls));
+                out.obj["ingested"] = Json::make_bool(r.ingested);
                 Json pr = Json::make_arr();
                 for (float v : r.probs) pr.arr.push_back(Json::make_double(v));
                 out.obj["probs"] = std::move(pr);
@@ -138,6 +147,7 @@ private:
                 out.obj["cos_t"] = Json::make_double(r.best_cos_t);
                 out.obj["cos_v"] = Json::make_double(r.best_cos_v);
                 out.obj["reason"] = Json::make_str(r.reason);
+                out.obj["latency_news_ms"] = Json::make_double(r.latency_news_ms);
                 out.obj["latency_ms"] = Json::make_double(r.latency_total_ms);
                 resp_body = out.dump();
             }

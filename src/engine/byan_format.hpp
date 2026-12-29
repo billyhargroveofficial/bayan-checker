@@ -16,6 +16,9 @@ constexpr uint32_t DTYPE_FP32 = 0;
 constexpr uint32_t DTYPE_FP16 = 1;
 constexpr uint32_t DTYPE_Q8_0 = 2;
 
+constexpr uint32_t BYAN_FLAG_NEWS_GATE_V1    = 1u << 0;
+constexpr uint32_t BYAN_FLAG_NEWS_TEMP_BAKED = 1u << 3;
+
 #pragma pack(push, 1)
 struct ByanHeader {
     char magic[8];
@@ -41,7 +44,14 @@ struct ByanHeader {
     uint32_t vis_ff;
     uint32_t vis_patches;
     float vis_norm_eps;
-    uint8_t reserved[128 - 112];
+    // Bytes 112..127 (previously zeroed reserved[16] — 100% v1/v2 backward-compatible!)
+    float tau_news;          // 112..115
+    float tau_news_floor;    // 116..119
+    uint32_t feature_flags;  // 120..123
+    uint8_t news_head_ver;   // 124
+    uint8_t news_meta_dim;   // 125
+    uint8_t news_aux_classes;// 126
+    uint8_t reserved_pad;    // 127
 };
 
 struct ByanTensorDesc {
