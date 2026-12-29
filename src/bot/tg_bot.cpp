@@ -295,7 +295,7 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
     }
 
     std::string msg_url = "https://api.telegram.org/bot" + cfg_.token + "/sendMessage";
-    HttpResponse r;
+    HttpClient::Response r;
     bool sent_as_sticker = false;
 
     if (use_sticker) {
