@@ -12,6 +12,65 @@ static uint64_t reply_key(int64_t chat_id, int64_t msg_id) {
     return (static_cast<uint64_t>(chat_id) * 1099511628211ULL) ^ static_cast<uint64_t>(msg_id);
 }
 
+static std::string format_age_ru(double dt_sec) {
+    int64_t s = std::max<int64_t>(0, static_cast<int64_t>(dt_sec + 0.5));
+    if (s < 60) return std::to_string(s) + " сек назад";
+    int64_t m = s / 60;
+    if (m < 60) return std::to_string(m) + " мин назад";
+    int64_t h = m / 60;
+    int64_t rem_m = m % 60;
+    if (h < 24) {
+        return rem_m > 0 ? (std::to_string(h) + " ч " + std::to_string(rem_m) + " мин назад")
+                         : (std::to_string(h) + " ч назад");
+    }
+    int64_t d = h / 24;
+    int64_t rem_h = h % 24;
+    return rem_h > 0 ? (std::to_string(d) + " дн " + std::to_string(rem_h) + " ч назад")
+                     : (std::to_string(d) + " дн назад");
+}
+
+static std::string format_proof_html(const BayanResult& res) {
+    int nth = std::max(1, res.repeats_7d) + 1;
+    auto pct = [](float v) {
+        return static_cast<int>(std::clamp(v * 100.0f, 0.0f, 100.0f) + 0.5f);
+    };
+
+    std::string match_tag;
+    if (res.reason == "exact_fwd_msg_id") {
+        match_tag = "точный репост";
+    } else if (res.reason == "exact_media_or_url") {
+        match_tag = "файл/ссылка 100%";
+    } else if (res.reason == "visual_bayan_protected") {
+        match_tag = "картинка " + std::to_string(pct(res.best_cos_v)) + "%";
+    } else if (res.reason == "clean_ocr_rescue") {
+        match_tag = "OCR скрина " + std::to_string(pct(res.best_cos_t)) + "%";
+    } else if (res.reason == "cross_modal_en_ru_bayan" || res.reason == "cross_modal_verbatim_quote") {
+        match_tag = "EN↔RU " + std::to_string(pct(res.best_cos_t)) + "%";
+    } else if (res.reason == "verbatim_partial_quote") {
+        match_tag = "копипаст " + std::to_string(pct(res.best_cos_t)) + "%";
+    } else if (res.reason == "cross_lingual_bayan") {
+        match_tag = "перевод " + std::to_string(pct(res.best_cos_t)) + "%";
+    } else if (res.best_cos_v > res.best_cos_t) {
+        match_tag = "картинка " + std::to_string(pct(res.best_cos_v)) + "%";
+    } else {
+        match_tag = "смысл " + std::to_string(pct(res.best_cos_t)) + "%";
+    }
+
+    char lat_buf[32];
+    if (res.latency_total_ms < 100.0) {
+        std::snprintf(lat_buf, sizeof(lat_buf), "%.1f ms", res.latency_total_ms);
+    } else {
+        std::snprintf(lat_buf, sizeof(lat_buf), "%.0f ms", res.latency_total_ms);
+    }
+
+    std::string out = "<b>Proof</b> · было " + format_age_ru(res.best_match_dt_sec) +
+                      " (" + std::to_string(nth) + "-й раз за 7д)\n<code>" +
+                      match_tag + " · баян " + std::to_string(pct(res.p_bayan)) +
+                      "% · новость " + std::to_string(pct(res.p_is_news)) +
+                      "% · " + lat_buf + "</code>";
+    return out;
+}
+
 static bool is_allowed_twitter_media_url(const std::string& u) {
     return u.rfind("https://pbs.twimg.com/", 0) == 0 ||
            u.rfind("https://video.twimg.com/", 0) == 0;
@@ -357,13 +416,18 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
             res.best_match_dt_sec, res.reason.c_str(), res.latency_total_ms);
         std::fflush(stdout);
 
-        // Follow-up message: reply "Proof" directly to the earlier original message in the chat
+        // Follow-up message: reply informative "Proof" card directly to the earlier original message
         if (cfg_.send_proof_reply && proof_target_id > 0 && proof_target_id != post.msg_id &&
             rate_limit_allow(post.chat_id)) {
             Json proof_payload = Json::make_obj();
             proof_payload.obj["chat_id"] = Json::make_int(post.chat_id);
-            proof_payload.obj["text"] = Json::make_str("Proof");
+            proof_payload.obj["text"] = Json::make_str(format_proof_html(res));
+            proof_payload.obj["parse_mode"] = Json::make_str("HTML");
             proof_payload.obj["disable_notification"] = Json::make_bool(true);
+
+            Json plpo = Json::make_obj();
+            plpo.obj["is_disabled"] = Json::make_bool(true);
+            proof_payload.obj["link_preview_options"] = std::move(plpo);
 
             Json prp = Json::make_obj();
             prp.obj["message_id"] = Json::make_int(proof_target_id);
