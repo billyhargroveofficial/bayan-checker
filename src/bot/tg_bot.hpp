@@ -23,6 +23,7 @@ struct BotConfig {
     bool shadow_mode = false;    // log verdicts without sending replies
     bool only_forwards = true;   // trigger replies only on reposts/forwards/images/links
     bool show_origin_link = false;
+    bool send_proof_reply = true; // send follow-up "Proof" replying to the matched original message
     float tau_override = -1.0f;
     double same_sender_grace_sec = 20.0;
     int max_album_items = 10;

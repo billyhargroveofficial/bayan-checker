@@ -262,13 +262,21 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
         text += " https://t.me/c/" + std::to_string(internal_id) + "/" + std::to_string(res.best_match_msg_id);
     }
 
+    int64_t proof_target_id = res.best_match_msg_id;
+    if (proof_target_id < 0) {
+        // Negative sub-ID from multi-image X post: -(orig_msg_id * 10 + idx + 1)
+        proof_target_id = (-proof_target_id - 1) / 10;
+    }
+
     if (cfg_.shadow_mode) {
         std::fprintf(stdout,
-            "[SHADOW] chat=%lld msg=%lld cls=%d(%s) p_bayan=%.3f match=#%lld dt=%.0fs cosT=%.3f cosV=%.3f reason=%s %.1fms -> WOULD REPLY: %s\n",
+            "[SHADOW] chat=%lld msg=%lld cls=%d(%s) p_bayan=%.3f match=#%lld dt=%.0fs cosT=%.3f cosV=%.3f reason=%s %.1fms -> WOULD REPLY: %s%s\n",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
             static_cast<int>(res.cls), bayan_label_ru(res.cls), res.p_bayan,
             static_cast<long long>(res.best_match_msg_id), res.best_match_dt_sec,
-            res.best_cos_t, res.best_cos_v, res.reason.c_str(), res.latency_total_ms, text.c_str());
+            res.best_cos_t, res.best_cos_v, res.reason.c_str(), res.latency_total_ms, text.c_str(),
+            (cfg_.send_proof_reply && proof_target_id > 0 && proof_target_id != post.msg_id)
+                ? (" + Proof->#" + std::to_string(proof_target_id)).c_str() : "");
         std::fflush(stdout);
         mark_replied(post.chat_id, post.msg_id);
         return;
@@ -315,6 +323,40 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
             static_cast<long long>(res.best_match_msg_id),
             res.best_match_dt_sec, res.reason.c_str(), res.latency_total_ms);
         std::fflush(stdout);
+
+        // Follow-up message: reply "Proof" directly to the earlier original message in the chat
+        if (cfg_.send_proof_reply && proof_target_id > 0 && proof_target_id != post.msg_id &&
+            rate_limit_allow(post.chat_id)) {
+            Json proof_payload = Json::make_obj();
+            proof_payload.obj["chat_id"] = Json::make_int(post.chat_id);
+            proof_payload.obj["text"] = Json::make_str("Proof");
+            proof_payload.obj["disable_notification"] = Json::make_bool(true);
+
+            Json prp = Json::make_obj();
+            prp.obj["message_id"] = Json::make_int(proof_target_id);
+            prp.obj["allow_sending_without_reply"] = Json::make_bool(false);
+            proof_payload.obj["reply_parameters"] = std::move(prp);
+
+            auto pr = http_.post_json(url, proof_payload.dump(), 15);
+            if (pr.status == 429) {
+                Json jr;
+                int retry = 5;
+                if (Json::parse(pr.body, jr)) {
+                    retry = static_cast<int>(jr.at("parameters").at("retry_after").as_int(5));
+                }
+                flood_wait_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(std::clamp(retry, 1, 120));
+                std::fprintf(stderr, "[TG 429 proof] retry_after=%ds\n", retry);
+            } else if (pr.status != 200) {
+                std::fprintf(stderr, "[TG proof err] target=#%lld status=%ld err=%s body=%s\n",
+                             static_cast<long long>(proof_target_id), pr.status, pr.error.c_str(), pr.body.c_str());
+            } else {
+                std::fprintf(stdout, "[SENT:PROOF] chat=%lld target=#%lld (for bayan=#%lld)\n",
+                             static_cast<long long>(post.chat_id),
+                             static_cast<long long>(proof_target_id),
+                             static_cast<long long>(post.msg_id));
+                std::fflush(stdout);
+            }
+        }
     }
 }
 
