@@ -256,6 +256,11 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
     if (res.cls == BayanClass::Norm) return;
     if (already_replied(post.chat_id, post.msg_id)) return;
 
+    const int tier_idx = static_cast<int>(res.cls) - 1;
+    const std::string& sticker_id =
+        (tier_idx >= 0 && tier_idx < 3) ? cfg_.tier_sticker_ids[static_cast<size_t>(tier_idx)] : std::string{};
+    const bool use_sticker = !sticker_id.empty();
+
     std::string text = bayan_emoji(res.cls);
     if (cfg_.show_origin_link && res.best_match_msg_id > 0 && post.chat_id < -1000000000000LL) {
         int64_t internal_id = -(post.chat_id + 1000000000000LL);
@@ -274,7 +279,8 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
             static_cast<int>(res.cls), bayan_label_ru(res.cls), res.p_bayan,
             static_cast<long long>(res.best_match_msg_id), res.best_match_dt_sec,
-            res.best_cos_t, res.best_cos_v, res.reason.c_str(), res.latency_total_ms, text.c_str(),
+            res.best_cos_t, res.best_cos_v, res.reason.c_str(), res.latency_total_ms,
+            use_sticker ? ("STICKER:" + std::to_string(tier_idx + 1)).c_str() : text.c_str(),
             (cfg_.send_proof_reply && proof_target_id > 0 && proof_target_id != post.msg_id)
                 ? (" + Proof->#" + std::to_string(proof_target_id)).c_str() : "");
         std::fflush(stdout);
@@ -288,22 +294,48 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
         return;
     }
 
-    Json payload = Json::make_obj();
-    payload.obj["chat_id"] = Json::make_int(post.chat_id);
-    payload.obj["text"] = Json::make_str(text);
-    payload.obj["disable_notification"] = Json::make_bool(true);
+    std::string msg_url = "https://api.telegram.org/bot" + cfg_.token + "/sendMessage";
+    HttpResponse r;
+    bool sent_as_sticker = false;
 
-    Json rp = Json::make_obj();
-    rp.obj["message_id"] = Json::make_int(post.msg_id);
-    rp.obj["allow_sending_without_reply"] = Json::make_bool(false);
-    payload.obj["reply_parameters"] = std::move(rp);
+    if (use_sticker) {
+        Json sp = Json::make_obj();
+        sp.obj["chat_id"] = Json::make_int(post.chat_id);
+        sp.obj["sticker"] = Json::make_str(sticker_id);
+        sp.obj["disable_notification"] = Json::make_bool(true);
+        Json rp = Json::make_obj();
+        rp.obj["message_id"] = Json::make_int(post.msg_id);
+        rp.obj["allow_sending_without_reply"] = Json::make_bool(false);
+        sp.obj["reply_parameters"] = std::move(rp);
 
-    Json lpo = Json::make_obj();
-    lpo.obj["is_disabled"] = Json::make_bool(true);
-    payload.obj["link_preview_options"] = std::move(lpo);
+        std::string st_url = "https://api.telegram.org/bot" + cfg_.token + "/sendSticker";
+        r = http_.post_json(st_url, sp.dump(), 15);
+        if (r.status == 200) {
+            sent_as_sticker = true;
+        } else if (r.status != 429) {
+            std::fprintf(stderr, "[TG sendSticker err -> fallback text] tier=%d status=%ld err=%s body=%s\n",
+                         tier_idx + 1, r.status, r.error.c_str(), r.body.c_str());
+        }
+    }
 
-    std::string url = "https://api.telegram.org/bot" + cfg_.token + "/sendMessage";
-    auto r = http_.post_json(url, payload.dump(), 15);
+    if (!sent_as_sticker && r.status != 429) {
+        Json payload = Json::make_obj();
+        payload.obj["chat_id"] = Json::make_int(post.chat_id);
+        payload.obj["text"] = Json::make_str(text);
+        payload.obj["disable_notification"] = Json::make_bool(true);
+
+        Json rp = Json::make_obj();
+        rp.obj["message_id"] = Json::make_int(post.msg_id);
+        rp.obj["allow_sending_without_reply"] = Json::make_bool(false);
+        payload.obj["reply_parameters"] = std::move(rp);
+
+        Json lpo = Json::make_obj();
+        lpo.obj["is_disabled"] = Json::make_bool(true);
+        payload.obj["link_preview_options"] = std::move(lpo);
+
+        r = http_.post_json(msg_url, payload.dump(), 15);
+    }
+
     if (r.status == 429) {
         Json jr;
         int retry = 5;
@@ -317,8 +349,9 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
     } else {
         mark_replied(post.chat_id, post.msg_id);
         std::fprintf(stdout,
-            "[SENT] chat=%lld msg=%lld -> %s (p=%.3f p_news=%.3f[%s] match=#%lld dt=%.0fs reason=%s %.1fms)\n",
+            "[SENT] chat=%lld msg=%lld -> %s%s (p=%.3f p_news=%.3f[%s] match=#%lld dt=%.0fs reason=%s %.1fms)\n",
             static_cast<long long>(post.chat_id), static_cast<long long>(post.msg_id),
+            sent_as_sticker ? ("STICKER_T" + std::to_string(tier_idx + 1) + " ").c_str() : "",
             text.c_str(), res.p_bayan, res.p_is_news, news_aux_name(res.news_aux_cls),
             static_cast<long long>(res.best_match_msg_id),
             res.best_match_dt_sec, res.reason.c_str(), res.latency_total_ms);
@@ -337,7 +370,7 @@ void TelegramBotRunner::send_bayan_reply(const LogicalPost& post, const BayanRes
             prp.obj["allow_sending_without_reply"] = Json::make_bool(false);
             proof_payload.obj["reply_parameters"] = std::move(prp);
 
-            auto pr = http_.post_json(url, proof_payload.dump(), 15);
+            auto pr = http_.post_json(msg_url, proof_payload.dump(), 15);
             if (pr.status == 429) {
                 Json jr;
                 int retry = 5;
@@ -634,7 +667,11 @@ int TelegramBotRunner::run(std::atomic<bool>& stop_flag) {
             chats_str += std::to_string(cfg_.allowed_chat_ids[i]);
         }
     }
-    std::fprintf(stdout, "[Bot] Started long-polling v3 (news_gate=ON, shadow=%s, only_forwards=%s, chats=[%s], offset=%lld)\n",
+    int n_stickers = 0;
+    for (const auto& s : cfg_.tier_sticker_ids) if (!s.empty()) ++n_stickers;
+    std::fprintf(stdout, "[Bot] Started long-polling v3 (news_gate=ON, stickers=%d/3, proof=%s, shadow=%s, only_forwards=%s, chats=[%s], offset=%lld)\n",
+                 n_stickers,
+                 cfg_.send_proof_reply ? "ON" : "OFF",
                  cfg_.shadow_mode ? "ON" : "OFF",
                  cfg_.only_forwards ? "ON" : "OFF",
                  chats_str.c_str(),

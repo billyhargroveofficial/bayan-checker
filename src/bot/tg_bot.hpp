@@ -24,6 +24,7 @@ struct BotConfig {
     bool only_forwards = true;   // trigger replies only on reposts/forwards/images/links
     bool show_origin_link = false;
     bool send_proof_reply = true; // send follow-up "Proof" replying to the matched original message
+    std::array<std::string, 3> tier_sticker_ids{}; // [0]=Bayan, [1]=SuperBayan, [2]=GigaBayan
     float tau_override = -1.0f;
     double same_sender_grace_sec = 20.0;
     int max_album_items = 10;

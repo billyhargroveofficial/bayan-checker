@@ -432,6 +432,11 @@ int main(int argc, char** argv) {
     std::string tok_json, golden_json, replay_jsonl;
     std::vector<std::string> seed_jsonls;
     std::string bot_token = std::getenv("BAYAN_BOT_TOKEN") ? std::getenv("BAYAN_BOT_TOKEN") : "";
+    std::array<std::string, 3> tier_stickers = {
+        std::getenv("BAYAN_STICKER_1") ? std::getenv("BAYAN_STICKER_1") : "",
+        std::getenv("BAYAN_STICKER_2") ? std::getenv("BAYAN_STICKER_2") : "",
+        std::getenv("BAYAN_STICKER_3") ? std::getenv("BAYAN_STICKER_3") : "",
+    };
     std::string http_host = "127.0.0.1";
     int http_port = 18790;
     int threads = 4;
@@ -479,6 +484,9 @@ int main(int argc, char** argv) {
         else if (a == "--seed-jsonl") seed_jsonls.push_back(next());
         else if (a == "--days") replay_days = std::atoi(next().c_str());
         else if (a == "--token") bot_token = next();
+        else if (a == "--sticker-1") tier_stickers[0] = next();
+        else if (a == "--sticker-2") tier_stickers[1] = next();
+        else if (a == "--sticker-3") tier_stickers[2] = next();
         else if (a == "--chat-id" || a == "--chat-ids") add_chat_ids(next());
         else if (a == "--shadow") shadow = true;
         else if (a == "--all-posts") only_forwards = false;
@@ -585,6 +593,7 @@ int main(int argc, char** argv) {
         cfg.shadow_mode = shadow;
         cfg.only_forwards = only_forwards;
         cfg.show_origin_link = show_link;
+        cfg.tier_sticker_ids = tier_stickers;
         TelegramBotRunner bot(clf, cache, std::move(cfg));
         return bot.run(g_stop);
     }
